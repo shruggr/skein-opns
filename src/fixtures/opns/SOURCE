@@ -1,0 +1,6 @@
+33 raw mainnet transactions (hex, one per file, named by txid), the test vectors of this app.
+Copied byte for byte from agent-env `wt-skein-sdk-opns-spike` (branch opns-covenant-spike, 8480d78),
+`chain/opns-spike/fixtures/`. That spike fetched them read-only from WhatsOnChain (`/tx/<txid>/hex`);
+the four that 1sat-stack also carries (`pkg/template/opns/testdata/`: 58b7558e, 935e2a47, 29ad92e0,
+2320c9d7) are byte-identical to those copies. No BUMPs, no BEEFs. Lineage and the mints they hold:
+plans/opns-overlay/plan-opns-app.md section B (carried in plan-opns-app-2.md).
