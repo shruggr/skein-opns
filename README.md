@@ -16,3 +16,27 @@ LOCAL ONLY on `next`: no remote; skein-overlay is a path dependency (`../wt-skei
 - `src/opns_topic.zig` (`tm_opns`), `src/opns_lookup.zig` (`ls_opns`; reads `/opns/origin/<name>`,
   `/opns/mine/<name>`, `POST /opns/origins`), `etc/app.json` (skein-overlay's rows in this app's name).
 - `src/fixtures/opns/` — 33 mainnet transactions (see its `SOURCE`).
+
+## A working instance with skein's binary (skein `next` gohost, as built)
+
+`image/` is the instance's image: the default image's rows (`etc/routes.json`, `etc/config.json`: the
+kernel's operations and the claim row, copied from skein `images/default`) and `etc/apps.json`
+installing `../zig-out/dist/opns` (the clean folder `zig build dist` writes). The chain node is another
+instance, made from a node image whose `etc/apps.json` installs a clean skein-chain folder (`etc/` and
+`bin/chain.wasm` only; skein ships no node image).
+
+```
+zig build dist                                   # here: zig-out/dist/opns
+(cd <skein>/gohost && CGO_ENABLED=0 go build -o ~/bin/skein ./cmd/skein)
+mkdir -p /tmp/node/etc && cp <skein>/images/default/etc/*.json /tmp/node/etc/
+echo '{"install": ["/abs/path/to/a/clean/skein-chain"]}' > /tmp/node/etc/apps.json
+skein run -home ~/.skein-opns -node-image /tmp/node &      # regtest only; listens on 127.0.0.1:8080
+skein create -home ~/.skein-opns opns "$PWD/image"
+curl http://127.0.0.1:8080/@opns/opns/mine/b
+curl -H 'Host: opns.localhost' http://127.0.0.1:8080/opns/mine/b
+```
+
+As built the host is regtest only, feeds its node no headers or proofs and broadcasts nowhere: a
+mined transaction is accepted only once its header is given to the host (Go `Chain().TakeHeaders`, as
+skein's tests do). The instance keeps the default image's claim row: the first signed
+`POST /@opns/kernel/claim` takes root.
