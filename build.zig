@@ -9,7 +9,7 @@
 const std = @import("std");
 
 /// The modules a program or the tests import, for one target.
-fn imports(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) [6]std.Build.Module.Import {
+fn imports(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) [7]std.Build.Module.Import {
     const ov = b.dependency("skein_overlay", .{ .target = target, .optimize = optimize });
     const sdk = ov.builder.dependency("skein_sdk", .{ .target = target, .optimize = optimize });
     return .{
@@ -19,11 +19,15 @@ fn imports(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .{ .name = "overlay_sk", .module = ov.module("sk") },
         .{ .name = "sk", .module = sdk.module("sk") },
         .{ .name = "cbor", .module = sdk.module("cbor") },
+        .{ .name = "inscription", .module = sdk.module("inscription") },
     };
 }
 
-/// The app's programs: name and root source. (P3, P4 add theirs.)
-const programs = [_][2][]const u8{};
+/// The app's programs: name and root source.
+const programs = [_][2][]const u8{
+    .{ "opns-topic", "src/opns_topic.zig" },
+    .{ "opns-lookup", "src/opns_lookup.zig" },
+};
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -70,5 +74,7 @@ pub fn build(b: *std.Build) void {
     });
     test_mod.addImport("ov_files", b.createModule(.{ .root_source_file = ov_files }));
     const tests = b.addTest(.{ .root_module = test_mod });
-    b.step("test", "natively: the decoder, the topic, the lookup, the manifest, the engine copy").dependOn(&b.addRunArtifact(tests).step);
+    const trun = b.addRunArtifact(tests);
+    trun.setCwd(b.path(".")); // the fixtures are read from src/fixtures/opns
+    b.step("test", "natively: the decoder, the topic, the lookup, the manifest, the engine copy").dependOn(&trun.step);
 }
