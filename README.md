@@ -10,4 +10,9 @@ LOCAL ONLY on `next`: no remote; skein-overlay is a path dependency (`../wt-skei
 - `zig build test` — the native tests; also checks that `bin/overlay.wasm` is skein-overlay's committed
   engine (copy it again when skein-overlay's changes).
 - `zig build bin` — the app's programs into `bin/` (committed; a fresh build leaves the tree clean).
+- `zig build dist` — `zig-out/dist/opns/`: `etc/app.json` and `bin/*.wasm` only, the clean folder an image's
+  `etc/apps.json` installs (the Go host hashes every file of an install entry and refuses a symlink).
+- `src/contract.zig` — the tree's constants (genesis, difficulty, contract prefix), all in one place.
+- `src/opns_topic.zig` (`tm_opns`), `src/opns_lookup.zig` (`ls_opns`; reads `/opns/origin/<name>`,
+  `/opns/mine/<name>`, `POST /opns/origins`), `etc/app.json` (skein-overlay's rows in this app's name).
 - `src/fixtures/opns/` — 33 mainnet transactions (see its `SOURCE`).

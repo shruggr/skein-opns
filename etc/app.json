@@ -1,0 +1,170 @@
+{
+  "kind": "app",
+  "name": "opns",
+  "version": "0.1.0",
+  "programs": {
+    "overlay": "bin/overlay.wasm",
+    "opns-topic": "bin/opns-topic.wasm",
+    "opns-lookup": "bin/opns-lookup.wasm"
+  },
+  "config": {
+    "overlay": {
+      "topics": {
+        "tm_opns": "opns-topic"
+      },
+      "lookups": {
+        "ls_opns": {
+          "program": "opns-lookup",
+          "topics": [
+            "tm_opns"
+          ]
+        }
+      }
+    }
+  },
+  "roles": {},
+  "routes": [
+    {
+      "kind": "request",
+      "path": "/opns/submit",
+      "role": "anyone",
+      "checks": [
+        "opns.overlay.admits",
+        "chain.beef"
+      ],
+      "callback": "opns/chain",
+      "answer": "/opns/submitted"
+    },
+    {
+      "kind": "request",
+      "path": "/opns/sync",
+      "role": "anyone",
+      "checks": [
+        "opns.overlay.admits",
+        "chain.beef"
+      ],
+      "callback": "opns/chain",
+      "answer": "/opns/synced"
+    },
+    {
+      "kind": "event",
+      "name": "opns/chain",
+      "service": "chain",
+      "handler": "opns.overlay.heard"
+    },
+    {
+      "kind": "read",
+      "path": "/opns/submitted",
+      "role": "anyone",
+      "handler": "opns.overlay.submitted"
+    },
+    {
+      "kind": "read",
+      "path": "/opns/synced",
+      "role": "anyone",
+      "handler": "opns.overlay.synced"
+    },
+    {
+      "kind": "request",
+      "path": "/opns/register",
+      "role": "root",
+      "handler": "opns.overlay.register"
+    },
+    {
+      "kind": "request",
+      "path": "/opns/deregister",
+      "role": "root",
+      "handler": "opns.overlay.deregister"
+    },
+    {
+      "kind": "request",
+      "path": "/opns/registerLookup",
+      "role": "root",
+      "handler": "opns.overlay.registerLookup"
+    },
+    {
+      "kind": "request",
+      "path": "/opns/deregisterLookup",
+      "role": "root",
+      "handler": "opns.overlay.deregisterLookup"
+    },
+    {
+      "kind": "read",
+      "path": "/opns/lookup",
+      "role": "anyone",
+      "handler": "opns.overlay.lookup"
+    },
+    {
+      "kind": "read",
+      "path": "/opns/listTopicManagers",
+      "role": "anyone",
+      "handler": "opns.overlay.listTopicManagers"
+    },
+    {
+      "kind": "read",
+      "path": "/opns/listLookupServiceProviders",
+      "role": "anyone",
+      "handler": "opns.overlay.listLookupServiceProviders"
+    },
+    {
+      "kind": "read",
+      "path": "/opns/getDocumentationForTopicManager",
+      "role": "anyone",
+      "handler": "opns.overlay.topicDocumentation"
+    },
+    {
+      "kind": "read",
+      "path": "/opns/getDocumentationForLookupServiceProvider",
+      "role": "anyone",
+      "handler": "opns.overlay.lookupDocumentation"
+    },
+    {
+      "kind": "read",
+      "path": "/opns/holds",
+      "role": "anyone",
+      "handler": "opns.overlay.holds"
+    },
+    {
+      "kind": "read",
+      "path": "/opns/anchors",
+      "role": "anyone",
+      "handler": "opns.overlay.anchors"
+    },
+    {
+      "kind": "read",
+      "path": "/opns/admitted",
+      "role": "anyone",
+      "handler": "opns.overlay.admitted"
+    },
+    {
+      "kind": "read",
+      "path": "/opns/syncFrame",
+      "role": "anyone",
+      "handler": "opns.overlay.sync"
+    },
+    {
+      "kind": "read",
+      "path": "/opns/origin/",
+      "prefix": true,
+      "role": "anyone",
+      "handler": "opns.opns-lookup.origin"
+    },
+    {
+      "kind": "read",
+      "path": "/opns/mine/",
+      "prefix": true,
+      "role": "anyone",
+      "handler": "opns.opns-lookup.mine"
+    },
+    {
+      "kind": "read",
+      "path": "/opns/origins",
+      "role": "anyone",
+      "handler": "opns.opns-lookup.origins"
+    }
+  ],
+  "services": [
+    "chain"
+  ],
+  "description": "OpNS (the mainnet tree, genesis 58b7558ea379f24266c7e2f5fe321992ad9a724fd7a87423ba412677179ccb25_0) on skein-overlay's engine (its program overlay, carried under this app's name; skein next). The topic tm_opns (program opns-topic) admits the genesis's output 0 and, for a transaction spending a node of the tree admitted here, outputs 0, 1, 2 (the node restated, the child node, the name); a transaction spending nothing admitted here whose input 0 cannot be read is not judged (MissingParents naming it: the overlay's check answers 422 Unknown, nothing recorded). The lookup ls_opns (program opns-lookup) keeps a name's origin and the mining frontier. The overlay's rows in this app's name: /opns/submit and /opns/sync (no handler; checks opns.overlay.admits then chain.beef; callback opns/chain; answers /opns/submitted, /opns/synced), the event row opns/chain (service chain), root's /opns/register etc., and the reads /opns/lookup (BRC-24: {type: origin | mine, name}), /opns/listTopicManagers, /opns/listLookupServiceProviders, the documentation reads, /opns/holds, /opns/anchors, /opns/admitted, /opns/syncFrame. This app's reads (as 1sat-stack's OpNS routes answer): /opns/origin/<name> \u2192 {name, outpoint: <txid>.<vout>} | 404 {error: Name not registered}; /opns/mine/<name> \u2192 {outpoint, domain} (the live node of the longest existing prefix) | 404 {error: No outpoint found} (taken, or nothing on its path); POST /opns/origins [<txid>_<vout> | <txid>.<vout>, \u2026] \u2192 {<txid>.<vout>: true} for those admitted here. The instance holds no chain app: it asks the kernel's chain service (services: [chain])."
+}

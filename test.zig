@@ -637,3 +637,125 @@ test "lookup: BRC-24 answers — origin and mine as output-lists; anything else 
     try testing.expectEqual(@as(usize, 0), (try ls.spec.answer(a, try l.svc(), &ch, try q.of(a, "origin", "nope"))).output_list.len);
     try testing.expectError(error.BadQuery, ls.spec.answer(a, try l.svc(), &ch, try q.of(a, "formula", "s")));
 }
+
+// --- P5: the manifest ---
+
+/// skein-overlay's manifest value renamed into this app: `/overlay/` → `/opns/`, `overlay.overlay.` →
+/// `opns.overlay.`, the callback `overlay/chain` → `opns/chain`.
+fn renamed(a: std.mem.Allocator, v: std.json.Value) !std.json.Value {
+    return switch (v) {
+        .string => |s| blk: {
+            const r1 = try std.mem.replaceOwned(u8, a, s, "/overlay/", "/opns/");
+            const r2 = try std.mem.replaceOwned(u8, a, r1, "overlay.overlay.", "opns.overlay.");
+            break :blk .{ .string = try std.mem.replaceOwned(u8, a, r2, "overlay/chain", "opns/chain") };
+        },
+        .array => |xs| blk: {
+            var arr = std.json.Array.init(a);
+            for (xs.items) |x| try arr.append(try renamed(a, x));
+            break :blk .{ .array = arr };
+        },
+        .object => |o| blk: {
+            var obj: std.json.ObjectMap = .empty;
+            var it = o.iterator();
+            while (it.next()) |e| try obj.put(a, e.key_ptr.*, try renamed(a, e.value_ptr.*));
+            break :blk .{ .object = obj };
+        },
+        else => v,
+    };
+}
+
+fn jsonEql(x: std.json.Value, y: std.json.Value) bool {
+    switch (x) {
+        .object => |xo| {
+            if (y != .object or xo.count() != y.object.count()) return false;
+            var it = xo.iterator();
+            while (it.next()) |e| if (!jsonEql(e.value_ptr.*, y.object.get(e.key_ptr.*) orelse return false)) return false;
+            return true;
+        },
+        .array => |xa| {
+            if (y != .array or xa.items.len != y.array.items.len) return false;
+            for (xa.items, y.array.items) |p, q| if (!jsonEql(p, q)) return false;
+            return true;
+        },
+        .string => |s| return y == .string and std.mem.eql(u8, s, y.string),
+        .bool => |b| return y == .bool and b == y.bool,
+        .integer => |n| return y == .integer and n == y.integer,
+        .null => return y == .null,
+        else => return false,
+    }
+}
+
+test "manifest: skein-overlay's rows in this app's name, then the three reads; the chain service, no requires; the topic and lookup declared" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const j = (try std.json.parseFromSliceLeaky(std.json.Value, a, @embedFile("etc/app.json"), .{})).object;
+    const ov = (try std.json.parseFromSliceLeaky(std.json.Value, a, ov_files.app_json, .{})).object;
+
+    try testing.expectEqualStrings("app", j.get("kind").?.string);
+    try testing.expectEqualStrings("opns", j.get("name").?.string);
+    try testing.expect(j.get("requires") == null);
+    try testing.expectEqual(@as(usize, 0), j.get("roles").?.object.count());
+    try testing.expect(jsonEql(ov.get("services").?, j.get("services").?)); // ["chain"]
+    try testing.expectEqual(@as(usize, 1), j.get("services").?.array.items.len);
+
+    // Programs: the engine under its role `overlay`, and this app's two, each a committed file.
+    const progs = j.get("programs").?.object;
+    try testing.expectEqual(@as(usize, 3), progs.count());
+    try testing.expectEqualStrings("bin/overlay.wasm", progs.get("overlay").?.string);
+    try testing.expectEqualStrings("bin/opns-topic.wasm", progs.get("opns-topic").?.string);
+    try testing.expectEqualStrings("bin/opns-lookup.wasm", progs.get("opns-lookup").?.string);
+    _ = @embedFile("bin/opns-topic.wasm");
+    _ = @embedFile("bin/opns-lookup.wasm");
+
+    // The topic and the lookup, declared (no root registration).
+    const cfg = j.get("config").?.object.get("overlay").?.object;
+    try testing.expectEqual(@as(usize, 1), cfg.get("topics").?.object.count());
+    try testing.expectEqualStrings("opns-topic", cfg.get("topics").?.object.get("tm_opns").?.string);
+    const lk = cfg.get("lookups").?.object;
+    try testing.expectEqual(@as(usize, 1), lk.count());
+    try testing.expectEqualStrings("opns-lookup", lk.get("ls_opns").?.object.get("program").?.string);
+    try testing.expectEqualStrings("tm_opns", lk.get("ls_opns").?.object.get("topics").?.array.items[0].string);
+
+    // The routes: every row of skein-overlay's manifest, renamed, in its order; then this app's three.
+    const rows = j.get("routes").?.array.items;
+    const ov_rows = ov.get("routes").?.array.items;
+    try testing.expectEqual(ov_rows.len + 3, rows.len);
+    for (ov_rows, rows[0..ov_rows.len]) |o, r| {
+        if (!jsonEql(try renamed(a, o), r)) {
+            std.debug.print("row differs from skein-overlay's renamed: {s}\n", .{(r.object.get("path") orelse r.object.get("name").?).string});
+            return error.TestUnexpectedResult;
+        }
+    }
+    // The submit row as the engine names it here.
+    try testing.expectEqualStrings("/opns/submit", rows[0].object.get("path").?.string);
+    try testing.expectEqualStrings("opns/chain", rows[0].object.get("callback").?.string);
+    try testing.expectEqualStrings("opns.overlay.admits", rows[0].object.get("checks").?.array.items[0].string);
+    const Extra = struct { path: []const u8, prefix: bool, handler: []const u8 };
+    const extra = [_]Extra{
+        .{ .path = "/opns/origin/", .prefix = true, .handler = "opns.opns-lookup.origin" },
+        .{ .path = "/opns/mine/", .prefix = true, .handler = "opns.opns-lookup.mine" },
+        .{ .path = "/opns/origins", .prefix = false, .handler = "opns.opns-lookup.origins" },
+    };
+    for (extra, rows[ov_rows.len..]) |x, r| {
+        const o = r.object;
+        try testing.expectEqual(@as(usize, if (x.prefix) 5 else 4), o.count());
+        try testing.expectEqualStrings("read", o.get("kind").?.string);
+        try testing.expectEqualStrings(x.path, o.get("path").?.string);
+        try testing.expectEqualStrings("anyone", o.get("role").?.string);
+        try testing.expectEqualStrings(x.handler, o.get("handler").?.string);
+        try testing.expectEqual(x.prefix, if (o.get("prefix")) |p| p.bool else false);
+    }
+    // Every handler and check of this app names one of its programs.
+    for (rows) |r| {
+        var names: std.ArrayList([]const u8) = .empty;
+        if (r.object.get("handler")) |h| try names.append(a, h.string);
+        if (r.object.get("checks")) |cs| for (cs.array.items) |x| try names.append(a, x.string);
+        for (names.items) |n| {
+            if (std.mem.startsWith(u8, n, "chain.")) continue; // the chain service's
+            var it = std.mem.splitScalar(u8, n, '.');
+            try testing.expectEqualStrings("opns", it.next().?);
+            try testing.expect(progs.get(it.next().?) != null);
+        }
+    }
+}

@@ -6,6 +6,10 @@
 //   zig build bin     the same, written to bin/*.wasm (committed)
 //   zig build test    natively: the decoder, the topic, the lookup, the manifest; and that
 //                     bin/overlay.wasm is skein-overlay's committed engine (the copy is not stale)
+//   zig build dist    zig-out/dist/opns/: the app as a host installs it (etc/app.json and the
+//                     committed bin/*.wasm, nothing else): a clean folder an image's
+//                     etc/apps.json can name (the Go host hashes every file of an install entry
+//                     and refuses a symbolic link in it, so a working tree is not one)
 const std = @import("std");
 
 /// The modules a program or the tests import, for one target.
@@ -29,6 +33,12 @@ const programs = [_][2][]const u8{
     .{ "opns-lookup", "src/opns_lookup.zig" },
 };
 
+fn names(comptime ps: anytype) [ps.len][]const u8 {
+    var out: [ps.len][]const u8 = undefined;
+    for (ps, 0..) |p, i| out[i] = p[0];
+    return out;
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
 
@@ -50,6 +60,13 @@ pub fn build(b: *std.Build) void {
         bin.addCopyFileToSource(exe.getEmittedBin(), b.fmt("bin/{s}.wasm", .{p[0]}));
     }
     b.step("bin", "write the app's programs into the tree: bin/*.wasm").dependOn(&bin.step);
+
+    const dist = b.step("dist", "zig-out/dist/opns/: etc/app.json and the committed bin/*.wasm, the clean install folder");
+    dist.dependOn(&b.addInstallFile(b.path("etc/app.json"), "dist/opns/etc/app.json").step);
+    for ([_][]const u8{"overlay"} ++ names(programs)) |p| {
+        const f = b.fmt("bin/{s}.wasm", .{p});
+        dist.dependOn(&b.addInstallFile(b.path(f), b.fmt("dist/opns/{s}", .{f})).step);
+    }
 
     // skein-overlay's committed files the tests compare against, read from the dependency's tree at
     // build time: its engine program (bin/overlay.wasm, which this app carries as a copy) and its
