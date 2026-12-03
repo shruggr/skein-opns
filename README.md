@@ -23,20 +23,28 @@ LOCAL ONLY on `next`: no remote; skein-overlay is a path dependency (`../wt-skei
 kernel's operations and the claim row, copied from skein `images/default`) and `etc/apps.json`
 installing `../zig-out/dist/opns` (the clean folder `zig build dist` writes). The chain node is another
 instance, made from a node image whose `etc/apps.json` installs a clean skein-chain folder (`etc/` and
-`bin/chain.wasm` only; skein ships no node image).
+`bin/chain.wasm` only; skein-chain now ships one: its `image/` and `zig build dist`).
 
 ```
 zig build dist                                   # here: zig-out/dist/opns
 (cd <skein>/gohost && CGO_ENABLED=0 go build -o ~/bin/skein ./cmd/skein)
 mkdir -p /tmp/node/etc && cp <skein>/images/default/etc/*.json /tmp/node/etc/
 echo '{"install": ["/abs/path/to/a/clean/skein-chain"]}' > /tmp/node/etc/apps.json
-skein run -home ~/.skein-opns -node-image /tmp/node &      # regtest only; listens on 127.0.0.1:8080
-skein create -home ~/.skein-opns opns "$PWD/image"
+skein run -home ~/.skein-opns/regtest -node-image /tmp/node &   # listens on 127.0.0.1:8080
+skein create -home ~/.skein-opns/regtest opns "$PWD/image"
 curl http://127.0.0.1:8080/@opns/opns/mine/b
 curl -H 'Host: opns.localhost' http://127.0.0.1:8080/opns/mine/b
 ```
 
-As built the host is regtest only, feeds its node no headers or proofs and broadcasts nowhere: a
-mined transaction is accepted only once its header is given to the host (Go `Chain().TakeHeaders`, as
-skein's tests do). The instance keeps the default image's claim row: the first signed
-`POST /@opns/kernel/claim` takes root.
+That is the stock binary on regtest, fed headers by hand. The OpNS host for a real network is
+`skein-opns` below.
+
+## The OpNS host: `skein-opns`
+
+`server/` is the Go module of the OpNS host, `server/cmd/skein-opns`: skein's host with the chain
+node, the `opns` instance, a header follower (go-chaintracks' client against a chaintracks service)
+and an importer (go-overlay-services' sync client against an existing Go overlay, a 1sat stack).
+`deploy/README.md` says how an admin stands it up for a network (the home `~/.skein-opns/<network>`,
+the two images with root granted to the host's own key, the header and import sources).
+`cd server && go test ./...` with `SKEIN_CHAIN_DIR` (a skein-chain folder after `zig build dist`) and
+`SKEIN_OPNS_DIR` (this folder after `zig build dist`) runs `TestBinaryOpNS` against the built binary.
