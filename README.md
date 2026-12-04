@@ -8,13 +8,19 @@ agent-env `plans/opns-overlay/plan-opns-app-2.md`.
 LOCAL ONLY on `next`: no remote; skein-overlay is a path dependency (`../wt-skein-overlay-next`).
 
 - `zig build test` — the native tests; also checks that `bin/overlay.wasm` is skein-overlay's committed
-  engine (copy it again when skein-overlay's changes).
-- `zig build bin` — the app's programs into `bin/` (committed; a fresh build leaves the tree clean).
+  engine (`zig build bin` copies it again when skein-overlay's changes).
+- `zig build bin` — the app's programs into `bin/`, and `bin/overlay.wasm` copied from the skein_overlay
+  dependency (committed; a fresh build leaves the tree clean).
 - `zig build dist` — `zig-out/dist/opns/`: `etc/app.json` and `bin/*.wasm` only, the clean folder an image's
   `etc/apps.json` installs (the Go host hashes every file of an install entry and refuses a symlink).
 - `src/contract.zig` — the tree's constants (genesis, difficulty, contract prefix), all in one place.
 - `src/opns_topic.zig` (`tm_opns`), `src/opns_lookup.zig` (`ls_opns`; reads `/opns/origin/<name>`,
-  `/opns/mine/<name>`, `POST /opns/origins`), `etc/app.json` (skein-overlay's rows in this app's name).
+  `/opns/mine/<name>`, `POST /opns/origins`), `etc/app.json` (skein-overlay's rows in this app's name;
+  nothing configured).
+- `ls_opns` keeps only facts (the overlay on facts): `opns/ls_opns/name/<name>`, `opns/ls_opns/node/<domain>`,
+  `opns/ls_opns/root`, each `{txid, vout, state}`; a later fact of a name replaces the earlier one. A mint is
+  read by position: output 0 the node restated, output 1 the child node, output 2 the name (output 1's
+  domain); output 2's script is never read.
 - `src/fixtures/opns/` — 33 mainnet transactions (see its `SOURCE`).
 
 ## A working instance with skein's binary (skein `next` gohost, as built)
@@ -35,6 +41,14 @@ skein create -home ~/.skein-opns/regtest opns "$PWD/image"
 curl http://127.0.0.1:8080/@opns/opns/mine/b
 curl -H 'Host: opns.localhost' http://127.0.0.1:8080/opns/mine/b
 ```
+
+The topic and the lookup are served only once root registers them (the manifest configures nothing).
+After `skein create`, three BRC-104 signed POSTs to the instance (at its host name `opns.localhost`, with
+go-sdk's `authhttp.AuthFetch` or any BRC-104 client), bodies dag-cbor: `/kernel/claim` `{}` (the first
+signed request makes its sender root); `/opns/register` `{"topic": "tm_opns", "program": "opns-topic"}`;
+`/opns/registerLookup` `{"service": "ls_opns", "program": "opns-lookup", "topics": ["tm_opns"]}`. Then
+`/opns/listTopicManagers` lists `tm_opns` and `/opns/mine/b` answers 404 until the genesis is submitted to
+`/opns/submit`.
 
 That is the stock binary on regtest, fed headers by hand. The OpNS host for a real network is
 `skein-opns` below.

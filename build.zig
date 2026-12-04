@@ -3,7 +3,9 @@
 // skein-overlay `next` worktree while `next` is local; the SDK comes through it).
 //
 //   zig build         → zig-out/bin/*.wasm (the app's programs)
-//   zig build bin     the same, written to bin/*.wasm (committed)
+//   zig build bin     the same, written to bin/*.wasm (committed); and bin/overlay.wasm, the engine,
+//                     copied from the skein_overlay dependency's committed bin/overlay.wasm (as
+//                     skein-amm's `bin` step does)
 //   zig build test    natively: the decoder, the topic, the lookup, the manifest; and that
 //                     bin/overlay.wasm is skein-overlay's committed engine (the copy is not stale)
 //   zig build dist    zig-out/dist/opns/: the app as a host installs it (etc/app.json and the
@@ -59,7 +61,10 @@ pub fn build(b: *std.Build) void {
         b.installArtifact(exe);
         bin.addCopyFileToSource(exe.getEmittedBin(), b.fmt("bin/{s}.wasm", .{p[0]}));
     }
-    b.step("bin", "write the app's programs into the tree: bin/*.wasm").dependOn(&bin.step);
+    // The engine: a copy of skein-overlay's committed program, carried under this app's name.
+    const ov_bin = b.dependency("skein_overlay", .{ .target = wasi, .optimize = .ReleaseSafe });
+    bin.addCopyFileToSource(ov_bin.path("bin/overlay.wasm"), "bin/overlay.wasm");
+    b.step("bin", "write the app's programs and the engine copy into the tree: bin/*.wasm").dependOn(&bin.step);
 
     const dist = b.step("dist", "zig-out/dist/opns/: etc/app.json and the committed bin/*.wasm, the clean install folder");
     dist.dependOn(&b.addInstallFile(b.path("etc/app.json"), "dist/opns/etc/app.json").step);

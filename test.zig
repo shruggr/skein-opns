@@ -22,7 +22,7 @@ test "bin/overlay.wasm is skein-overlay's committed engine program (the copy is 
         var h2: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(ours, &h1, .{});
         std.crypto.hash.sha2.Sha256.hash(ov_files.overlay_wasm, &h2, .{});
-        std.debug.print("bin/overlay.wasm ({d} B, sha256 {x}) differs from skein-overlay's bin/overlay.wasm ({d} B, sha256 {x}): copy it again (cp <skein-overlay>/bin/overlay.wasm bin/) and commit it\n", .{ ours.len, h1, ov_files.overlay_wasm.len, h2 });
+        std.debug.print("bin/overlay.wasm ({d} B, sha256 {x}) differs from skein-overlay's bin/overlay.wasm ({d} B, sha256 {x}): run `zig build bin` and commit it\n", .{ ours.len, h1, ov_files.overlay_wasm.len, h2 });
         return error.StaleEngineCopy;
     }
 }
@@ -138,9 +138,13 @@ test "contract: every mint's outputs 0 and 1 decode as nodes of the tree; output
         try testing.expectEqualStrings(n0.domain, n1.domain[0 .. n1.domain.len - 1]);
         // Both new nodes carry the same proof of work (the new seed).
         try testing.expectEqualSlices(u8, n0.pow, n1.pow);
-        // Output 2 is the name, not a node.
+        // Output 2 is the name, not a node; the covenant's envelope in it inscribes output 1's domain.
         try testing.expect(contract.decode(out(t, 2)) == null);
-        try testing.expectEqualStrings(n1.domain, contract.name(out(t, 2)).?);
+        try testing.expectEqualStrings(n1.domain, ins.envelope(out(t, 2)).?.content);
+        // Read by position: the mint is output 0's and output 1's domains.
+        const m = contract.mint(t.outputs).?;
+        try testing.expectEqualStrings(n0.domain, m.node);
+        try testing.expectEqualStrings(n1.domain, m.child);
     }
     for (lineage ++ others) |x| {
         const t = try f.tx(a, x[0]);
@@ -151,7 +155,7 @@ test "contract: every mint's outputs 0 and 1 decode as nodes of the tree; output
     try testing.expectEqualStrings("s", contract.decode(out(try f.tx(a, "29ad92e0"), 0)).?.domain);
 }
 
-test "contract: P2PKH outputs and a changed id do not decode; isNode" {
+test "contract: P2PKH outputs and a changed id do not decode; nodeAt reads by position" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -164,41 +168,39 @@ test "contract: P2PKH outputs and a changed id do not decode; isNode" {
     flipped[contract.prefix.len + 3] ^= 0x01; // OP_RETURN OP_FALSE 0x24 <id…>
     try testing.expect(contract.state(flipped) != null);
     try testing.expect(contract.decode(flipped) == null);
-    // isNode: the genesis output is the root (""), a mint's nodes their domains, the name none.
+    // nodeAt: the genesis output is the root (""), its other outputs none; a mint's outputs 0 and 1
+    // their domains, its output 2 none.
     const g = try f.tx(a, "58b7558e");
-    try testing.expectEqualStrings("", contract.isNode(contract.genesis_txid, 0, out(g, 0)).?);
+    try testing.expectEqualStrings("", contract.nodeAt(contract.genesis_txid, g.outputs, 0).?);
+    try testing.expect(contract.nodeAt(contract.genesis_txid, g.outputs, 1) == null);
+    try testing.expect(contract.mint(g.outputs) == null); // the genesis is no mint (its output 0 has an empty id)
     const mt = txidOf(f, "935e2a47");
-    try testing.expectEqualStrings("", contract.isNode(mt, 0, out(m, 0)).?);
-    try testing.expectEqualStrings("s", contract.isNode(mt, 1, out(m, 1)).?);
-    try testing.expect(contract.isNode(mt, 2, out(m, 2)) == null);
-    // The genesis output's bytes at another outpoint are no node (its id is empty).
-    try testing.expect(contract.isNode(mt, 0, out(g, 0)) == null);
+    try testing.expectEqualStrings("", contract.nodeAt(mt, m.outputs, 0).?);
+    try testing.expectEqualStrings("s", contract.nodeAt(mt, m.outputs, 1).?);
+    try testing.expect(contract.nodeAt(mt, m.outputs, 2) == null);
+    // A transaction whose output 0 does not decode (the id flipped) is no mint: none of its outputs is a node.
+    var outs = try a.dupe(bsvz.transaction.Output, m.outputs);
+    outs[0].locking_script = .init(flipped);
+    try testing.expect(contract.mint(outs) == null);
+    try testing.expect(contract.nodeAt(mt, outs, 1) == null);
 }
 
-test "contract: a name output is an ord envelope of application/op-ns with the marker and the tree's id after it" {
+test "contract: a fixture's name output is an ord envelope of application/op-ns with the marker and the tree's id after it" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const f = try Fixtures.load(a);
     for (try mints(a, f)) |t| {
+        // (A fact about the fixtures' output 2, whose locks are plain: the app never reads output 2.)
         const e = ins.envelope(out(t, 2)).?;
-        try testing.expectEqualStrings(contract.name_type, e.content_type.?);
+        try testing.expectEqualStrings("application/op-ns", e.content_type.?);
         // The trailer: OP_RETURN <push33 marker> <push36 id> (report 01 §1.2).
         var pos: usize = 0;
         try testing.expectEqual(@as(u8, 0x6a), ins.readOp(e.suffix, &pos).?.op);
         try testing.expectEqualStrings("1opNSUJVbBc2Vf8LFNSoywGGK4jMcGVrC", ins.readOp(e.suffix, &pos).?.data);
         try testing.expectEqualSlices(u8, &contract.genesisId(), ins.readOp(e.suffix, &pos).?.data);
-        // Nodes and P2PKH outputs carry no name.
-        try testing.expect(contract.name(out(t, 0)) == null);
-        try testing.expect(contract.name(out(t, 1)) == null);
     }
-    // Another content type: no name.
-    const n = try f.tx(a, "2b17a6c5");
-    const changed = try a.dupe(u8, out(n, 2));
-    const at = std.mem.indexOf(u8, changed, contract.name_type).?;
-    changed[at] = 'b';
-    try testing.expect(contract.name(changed) == null);
-    try testing.expectEqualStrings("shr", contract.name(out(n, 2)).?);
+    try testing.expectEqualStrings("shr", ins.envelope(out(try f.tx(a, "2b17a6c5"), 2)).?.content);
 }
 
 // --- P3: the topic manager, through the topic contract's `judge` over a store ---
@@ -340,13 +342,15 @@ test "topic: metadata and documentation through the topic contract's describe" {
 const ls = @import("src/opns_lookup.zig");
 const lookup = @import("lookup");
 
-/// The kernel's event index a lookup reads, over one log: `{name, latest?}` (exact names only: the
-/// lookup reads no prefix).
+/// The kernel's event index a lookup reads and emits into, over one log: `emit` appends the fact
+/// (name = its `event`, record = the emitted map), `events` reads `{name, latest?}` (exact names only:
+/// the lookup reads no prefix). A hook sees the facts raised before it, as in the kernel's step.
 const Ls = struct {
     a: std.mem.Allocator,
     s: w.store.Store,
-    state: ?[]const u8 = null,
-    log: std.ArrayList(struct { name: []const u8, record: Value }) = .empty,
+    log: std.ArrayList(Fact) = .empty,
+
+    const Fact = struct { name: []const u8, record: Value };
 
     fn events(ctx: *anyopaque, a: std.mem.Allocator, q: Value) anyerror!Value {
         const self: *Ls = @ptrCast(@alignCast(ctx));
@@ -359,8 +363,15 @@ const Ls = struct {
         if ((q.getBool("latest") orelse false) and rows.items.len > 1) return .{ .array = rows.items[rows.items.len - 1 ..] };
         return .{ .array = rows.items };
     }
-    fn emit(_: *anyopaque, _: std.mem.Allocator, _: Value) anyerror!void {
-        return error.NoEmitExpected; // ls_opns raises no events
+    fn emit(ctx: *anyopaque, _: std.mem.Allocator, ev: Value) anyerror!void {
+        const self: *Ls = @ptrCast(@alignCast(ctx));
+        const n = ev.getText("event") orelse return error.BadEvent;
+        // The kernel's name rule (kernel-zig log.zig isEventName): segments, none empty, no space or NUL.
+        var it = std.mem.splitScalar(u8, n, '/');
+        while (it.next()) |seg| if (seg.len == 0) return error.BadEventName;
+        for (n) |ch| if (ch == 0 or std.ascii.isWhitespace(ch)) return error.BadEventName;
+        if (!std.mem.startsWith(u8, n, "opns/")) return error.NotUnderApp;
+        try self.log.append(self.a, .{ .name = n, .record = ev });
     }
     fn kernel(self: *Ls) lookup.Kernel {
         return .{ .ctx = self, .emitFn = emit, .eventsFn = events };
@@ -368,9 +379,7 @@ const Ls = struct {
 
     fn svc(self: *Ls) !*lookup.Service {
         const x = try self.a.create(lookup.Service);
-        x.* = try lookup.Service.loadIndex(self.a, self.s, ls.service_name, ls.index_name, ls.spec.maps, self.state);
-        x.kernel = self.kernel();
-        x.app = "opns";
+        x.* = .{ .arena = self.a, .store = self.s, .name = ls.service_name, .kernel = self.kernel(), .app = "opns" };
         return x;
     }
 
@@ -383,8 +392,7 @@ const Ls = struct {
             .{ .key = "topic", .value = .{ .text = "tm_opns" } },
         };
         const arg: Value = .{ .map = try std.mem.concat(self.a, w.cbor.Entry, &.{ &head, rest }) };
-        const h = try lookup.handleWith(self.a, ls.spec, self.s, .regtest, self.state, null, func, arg, self.kernel());
-        if (h.state) |sc| self.state = sc;
+        _ = try lookup.handleWith(self.a, ls.spec, self.s, .regtest, null, func, arg, self.kernel());
     }
 
     fn outputFact(self: *Ls, txid: [32]u8, vout: u32, st: []const u8) !void {
@@ -434,10 +442,32 @@ const Ls = struct {
         const o = (try ls.origin(self.a, try self.svc(), name)) orelse return null;
         return try ls.opString(self.a, o);
     }
+    /// The live node of `domain` (its latest node or root fact, when live).
     fn mineOf(self: *Ls, domain: []const u8) !?[]const u8 {
-        const v = (try (try self.svc()).map("mine").get(try ls.key(self.a, domain))) orelse return null;
-        const o = try w.store.outpointOf(v.bytes);
-        return try ls.opString(self.a, .{ .txid = o.txid, .vout = o.vout });
+        const o = (try ls.liveNode(self.a, try self.svc(), domain)) orelse return null;
+        return try ls.opString(self.a, o);
+    }
+
+    /// The latest record of each distinct fact name under `prefix` (in first-raised order), kept
+    /// when its `state` is `st`.
+    fn countLatest(self: *Ls, prefix: []const u8, st: []const u8) !usize {
+        var seen: std.StringArrayHashMapUnmanaged(Value) = .empty;
+        for (self.log.items) |e| if (std.mem.startsWith(u8, e.name, prefix)) try seen.put(self.a, e.name, e.record);
+        var n: usize = 0;
+        for (seen.values()) |r| if (std.mem.eql(u8, r.getText("state").?, st)) {
+            n += 1;
+        };
+        return n;
+    }
+
+    /// The facts raised from index `from` on, as `<name> <txid prefix 8>.<vout> <state>` lines.
+    fn factsFrom(self: *Ls, from: usize) ![]const []const u8 {
+        var out_: std.ArrayList([]const u8) = .empty;
+        for (self.log.items[from..]) |e| {
+            if (!std.mem.startsWith(u8, e.name, "opns/ls_opns/")) continue;
+            try out_.append(self.a, try std.fmt.allocPrint(self.a, "{s} {s}.{d} {s}", .{ e.name, e.record.getText("txid").?[0..8], e.record.getUint("vout").?, e.record.getText("state").? }));
+        }
+        return out_.items;
     }
 
     /// A read row's answer: {status, body}.
@@ -513,13 +543,14 @@ test "lookup: the connected lineage — the frontier, the names; a spent node is
         defer sa.free(d);
         try expectOpt(d, try l.mineOf(x[0]));
     }
-    try testing.expectEqual(@as(usize, 7), try (try l.svc()).map("mine").count());
+    // 7 domains whose latest node fact is live (the root among them), 6 names admitted.
+    try testing.expectEqual(@as(usize, 7), try l.countLatest("opns/ls_opns/node/", "live") + try l.countLatest("opns/ls_opns/root", "live"));
     for (lineage) |x| {
         const d = dotted(f, x[0], 2);
         defer sa.free(d);
         try expectOpt(d, try l.origin(x[1]));
     }
-    try testing.expectEqual(@as(usize, 6), try (try l.svc()).map("names").count());
+    try testing.expectEqual(@as(usize, 6), try l.countLatest("opns/ls_opns/name/", "admitted"));
     const shr1 = dotted(f, "2b17a6c5", 1);
     defer sa.free(shr1);
     try expectOpt(try std.fmt.allocPrint(a, "{s}|shr", .{shr1}), try l.frontier("shrx"));
@@ -622,7 +653,7 @@ test "lookup: BRC-24 answers — origin and mine as output-lists; anything else 
     const f = try Fixtures.load(a);
     var l: Ls = .{ .a = a, .s = ms.store() };
     try lineageIn(&l, f);
-    var ch = try lookup.Chain.load(a, l.s, null, .regtest);
+    var ch = lookup.Chain.init(a, l.s, .regtest, "chain");
     const q = struct {
         fn of(al: std.mem.Allocator, t: []const u8, n: []const u8) !Value {
             return .{ .map = try al.dupe(w.cbor.Entry, &.{ .{ .key = "type", .value = .{ .text = t } }, .{ .key = "name", .value = .{ .text = n } } }) };
@@ -636,6 +667,221 @@ test "lookup: BRC-24 answers — origin and mine as output-lists; anything else 
     try testing.expectEqual(@as(u32, 1), m[0].vout);
     try testing.expectEqual(@as(usize, 0), (try ls.spec.answer(a, try l.svc(), &ch, try q.of(a, "origin", "nope"))).output_list.len);
     try testing.expectError(error.BadQuery, ls.spec.answer(a, try l.svc(), &ch, try q.of(a, "formula", "s")));
+}
+
+test "lookup: the facts — names and records of the genesis, a mint, a rejection, a spend" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ms = w.store.MemStore.init(testing.allocator);
+    defer ms.deinit();
+    const f = try Fixtures.load(a);
+    var l: Ls = .{ .a = a, .s = ms.store() };
+    const facts = struct {
+        fn expect(got: []const []const u8, want: []const []const u8) !void {
+            try testing.expectEqual(want.len, got.len);
+            for (want, got) |x, y| try testing.expectEqualStrings(x, y);
+        }
+    };
+
+    // The genesis: its output 0 is the root.
+    try l.item(f.get("58b7558e"), &.{0}, false);
+    try facts.expect(try l.factsFrom(0), &.{"opns/ls_opns/root 58b7558e.0 live"});
+    // 935e2a47 mints `s` from the root: the root restated, the child node, the name (output 1's domain).
+    // The genesis output's `spent` writes nothing: the root's latest fact already names 935e2a47:0.
+    var at = l.log.items.len;
+    try l.item(f.get("935e2a47"), &.{ 0, 1, 2 }, true);
+    try facts.expect(try l.factsFrom(at), &.{ "opns/ls_opns/root 935e2a47.0 live", "opns/ls_opns/node/s 935e2a47.1 live", "opns/ls_opns/name/s 935e2a47.2 admitted" });
+    for ([_][]const u8{ "2b00ff12", "29ad92e0" }) |p| try l.item(f.get(p), &.{ 0, 1, 2 }, true);
+    at = l.log.items.len;
+    try l.item(f.get("2b17a6c5"), &.{ 0, 1, 2 }, true);
+    try facts.expect(try l.factsFrom(at), &.{ "opns/ls_opns/node/sh 2b17a6c5.0 live", "opns/ls_opns/node/shr 2b17a6c5.1 live", "opns/ls_opns/name/shr 2b17a6c5.2 admitted" });
+    // One record whole: {event, txid (display hex), vout, state}, nothing else.
+    const rec = l.log.items[at + 2].record; // after the three facts come the engine's output facts
+    try testing.expectEqual(@as(usize, 4), rec.map.len);
+    try testing.expectEqualStrings("opns/ls_opns/name/shr", rec.getText("event").?);
+    try testing.expectEqualStrings(&w.header.toHex(txidOf(f, "2b17a6c5")), rec.getText("txid").?);
+    try testing.expectEqual(@as(u64, 2), rec.getUint("vout").?);
+    try testing.expectEqualStrings("admitted", rec.getText("state").?);
+
+    // Its rejection: its two nodes and its name reverted; the node it spent (sh, 29ad92e0:1) live again.
+    at = l.log.items.len;
+    try l.rejected(f.get("2b17a6c5"), &.{0});
+    try facts.expect(try l.factsFrom(at), &.{ "opns/ls_opns/node/sh 2b17a6c5.0 reverted", "opns/ls_opns/node/shr 2b17a6c5.1 reverted", "opns/ls_opns/name/shr 2b17a6c5.2 reverted", "opns/ls_opns/node/sh 29ad92e0.1 live" });
+    // Rejected again: nothing more (the latest facts no longer name its outputs live or admitted;
+    // the given-back node is restated live, a later fact of the same name).
+    at = l.log.items.len;
+    try l.rejected(f.get("2b17a6c5"), &.{});
+    try facts.expect(try l.factsFrom(at), &.{});
+    // A spend of the live node `sh` that restates nothing (the hook alone): spent.
+    at = l.log.items.len;
+    try l.hook("spent", &.{
+        .{ .key = "outpoint", .value = .{ .map = try a.dupe(w.cbor.Entry, &.{
+            .{ .key = "tx", .value = .{ .cid = try a.dupe(u8, &w.store.hashCid(.tx, txidOf(f, "29ad92e0"))) } },
+            .{ .key = "vout", .value = .{ .uint = 1 } },
+        }) } },
+        .{ .key = "spendingTx", .value = .{ .cid = try ms.store().putBitcoin(a, .tx, f.get("2b17a6c5")) } },
+    });
+    try facts.expect(try l.factsFrom(at), &.{"opns/ls_opns/node/sh 29ad92e0.1 spent"});
+    try expectOpt(null, try l.mineOf("sh"));
+    // Nothing is taken away: every fact of node/sh is still in the log, the latest decides.
+    var n_sh: usize = 0;
+    for (l.log.items) |e| if (std.mem.eql(u8, e.name, "opns/ls_opns/node/sh")) {
+        n_sh += 1;
+    };
+    try testing.expectEqual(@as(usize, 5), n_sh); // 29ad:1 live, 2b17:0 live, reverted, 29ad:1 live, spent
+}
+
+/// `raw` with output `vout`'s locking script replaced by `script` (re-serialised; a new txid).
+fn withOutput(a: std.mem.Allocator, raw: []const u8, vout: usize, script: []const u8) ![]u8 {
+    const t = try Tx.parse(a, raw);
+    const outs = try a.dupe(bsvz.transaction.Output, t.outputs);
+    outs[vout].locking_script = .init(script);
+    var t2 = t;
+    t2.outputs = outs;
+    return t2.serialize(a);
+}
+
+/// An `ord` envelope of `application/op-ns` inscribing `content`: OP_0 OP_IF "ord" OP_1 <type> OP_0 <content> OP_ENDIF.
+fn opnsEnvelope(a: std.mem.Allocator, content: []const u8) ![]u8 {
+    var b: std.ArrayList(u8) = .empty;
+    try b.appendSlice(a, &.{ 0x00, 0x63, 0x03 });
+    try b.appendSlice(a, "ord");
+    try b.appendSlice(a, &.{ 0x51, 0x11 });
+    try b.appendSlice(a, "application/op-ns");
+    try b.appendSlice(a, &.{ 0x00, @intCast(content.len) });
+    try b.appendSlice(a, content);
+    try b.append(a, 0x68);
+    return b.items;
+}
+
+test "lookup: a mint whose output 0 or 1 is no node of the tree is no mint — no fact, no failure" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ms = w.store.MemStore.init(testing.allocator);
+    defer ms.deinit();
+    const f = try Fixtures.load(a);
+    var l: Ls = .{ .a = a, .s = ms.store() };
+    try l.item(f.get("58b7558e"), &.{0}, false);
+    const m = try f.tx(a, "935e2a47");
+    for ([_]usize{ 0, 1 }) |vout| {
+        // The output's id flipped by one byte: the prefix and a state still, but no node of this tree.
+        const flipped = try a.dupe(u8, out(m, vout));
+        flipped[contract.prefix.len + 3] ^= 0x01;
+        const raw = try withOutput(a, f.get("935e2a47"), vout, flipped);
+        const at = l.log.items.len;
+        // Admitted (outputs 0, 1, 2), then its input's spend, then a rejection with that input given
+        // back: each hook runs and succeeds; nothing is written for the transaction's outputs. Its
+        // input, the genesis output, was spent and restated by nothing: the root is spent, then live
+        // again when given back.
+        try l.item(raw, &.{ 0, 1, 2 }, true);
+        try l.rejected(raw, &.{0});
+        const g = w.header.toHex(contract.genesis_txid);
+        const want = [_][]const u8{
+            try std.fmt.allocPrint(a, "opns/ls_opns/root {s}.0 spent", .{g[0..8]}),
+            try std.fmt.allocPrint(a, "opns/ls_opns/root {s}.0 live", .{g[0..8]}),
+        };
+        const got = try l.factsFrom(at);
+        try testing.expectEqual(want.len, got.len);
+        for (want, got) |x, y| try testing.expectEqualStrings(x, y);
+        // A spend of its output 0 or 1 is no node's spend: nothing.
+        const at2 = l.log.items.len;
+        try l.hook("spent", &.{
+            .{ .key = "outpoint", .value = .{ .map = try a.dupe(w.cbor.Entry, &.{
+                .{ .key = "tx", .value = .{ .cid = try a.dupe(u8, &w.store.hashCid(.tx, w.beef.txidOf(raw))) } },
+                .{ .key = "vout", .value = .{ .uint = vout } },
+            }) } },
+            .{ .key = "spendingTx", .value = .{ .cid = try ms.store().putBitcoin(a, .tx, f.get("2b00ff12")) } },
+        });
+        try testing.expectEqual(@as(usize, 0), (try l.factsFrom(at2)).len);
+    }
+    // The root is still the genesis output; `s` is not taken.
+    try expectOpt(null, try l.origin("s"));
+    const g0 = dotted(f, "58b7558e", 0);
+    defer testing.allocator.free(g0);
+    try expectOpt(try std.fmt.allocPrint(a, "{s}|", .{g0}), try l.frontier("s"));
+}
+
+test "lookup (B1): output 2's lock carrying its own application/op-ns envelope names nothing; the name is output 1's domain" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try Fixtures.load(a);
+    const m = try f.tx(a, "935e2a47");
+    // A valid-looking name and one that is no fact-name segment (a `/`, a capital, a space).
+    for ([_][]const u8{ "zzz", "Bad/Na me" }) |lock_name| {
+        var ms = w.store.MemStore.init(testing.allocator);
+        defer ms.deinit();
+        var l: Ls = .{ .a = a, .s = ms.store() };
+        // Output 2 = <envelope inscribing lock_name> ‖ the covenant's output 2 (the lock comes first).
+        const script = try std.mem.concat(a, u8, &.{ try opnsEnvelope(a, lock_name), out(m, 2) });
+        try testing.expectEqualStrings(lock_name, ins.envelope(script).?.content); // what a scan of output 2 would read
+        const raw = try withOutput(a, f.get("935e2a47"), 2, script);
+        const t = w.beef.txidOf(raw);
+        try l.item(f.get("58b7558e"), &.{0}, false);
+        const at = l.log.items.len;
+        try l.item(raw, &.{ 0, 1, 2 }, true);
+        const h = w.header.toHex(t);
+        try testing.expectEqual(@as(usize, 3), (try l.factsFrom(at)).len);
+        try testing.expectEqualStrings(try std.fmt.allocPrint(a, "opns/ls_opns/name/s {s}.2 admitted", .{h[0..8]}), (try l.factsFrom(at))[2]);
+        for (l.log.items) |e| try testing.expect(std.mem.indexOf(u8, e.name, "zzz") == null and std.mem.indexOf(u8, e.name, "Bad") == null);
+        try expectOpt(try std.fmt.allocPrint(a, "{s}.2", .{&h}), try l.origin("s"));
+        try expectOpt(null, try l.origin("zzz"));
+        // Its rejection reverts the name of output 1's domain.
+        try l.rejected(raw, &.{0});
+        try expectOpt(null, try l.origin("s"));
+    }
+}
+
+test "lookup and topic (B1): output 2's lock starting like a node of the tree is no node; spending it admits nothing" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ms = w.store.MemStore.init(testing.allocator);
+    defer ms.deinit();
+    const s = ms.store();
+    const f = try Fixtures.load(a);
+    const m = try f.tx(a, "935e2a47");
+    // Output 2 = a real node script of the tree (397ccdfd's output 1, domain `zq`) ‖ the covenant's output 2.
+    const zq = out(try f.tx(a, "397ccdfd"), 1);
+    const script = try std.mem.concat(a, u8, &.{ zq, out(m, 2) });
+    try testing.expectEqualStrings("zq", contract.decode(script).?.domain); // what decoding output 2 would read
+    const raw = try withOutput(a, f.get("935e2a47"), 2, script);
+    const t = w.beef.txidOf(raw);
+
+    // The lookup: no node fact for `zq`; the mint's three facts by position.
+    var l: Ls = .{ .a = a, .s = s };
+    try l.item(f.get("58b7558e"), &.{0}, false);
+    const at = l.log.items.len;
+    try l.item(raw, &.{ 0, 1, 2 }, true);
+    const h = w.header.toHex(t);
+    const got = try l.factsFrom(at);
+    try testing.expectEqual(@as(usize, 3), got.len);
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "opns/ls_opns/root {s}.0 live", .{h[0..8]}), got[0]);
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "opns/ls_opns/node/s {s}.1 live", .{h[0..8]}), got[1]);
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "opns/ls_opns/name/s {s}.2 admitted", .{h[0..8]}), got[2]);
+    try expectOpt(null, try l.mineOf("zq"));
+    for (l.log.items) |e| try testing.expect(std.mem.indexOf(u8, e.name, "zq") == null);
+    // A spend of output 2 (the name output) is no node's spend: nothing written.
+    const at2 = l.log.items.len;
+    try l.hook("spent", &.{
+        .{ .key = "outpoint", .value = .{ .map = try a.dupe(w.cbor.Entry, &.{
+            .{ .key = "tx", .value = .{ .cid = try a.dupe(u8, &w.store.hashCid(.tx, t)) } },
+            .{ .key = "vout", .value = .{ .uint = 2 } },
+        }) } },
+        .{ .key = "spendingTx", .value = .{ .cid = try s.putBitcoin(a, .tx, try spendOf(a, t, 2)) } },
+    });
+    try testing.expectEqual(@as(usize, 0), (try l.factsFrom(at2)).len);
+
+    // The topic: a transaction spending that output 2 (an admitted coin) retains nothing, admits nothing.
+    const j = try judge(a, s, try spendOf(a, t, 2), &.{0});
+    try testing.expectEqual(@as(usize, 0), j.admit.len);
+    try testing.expectEqual(@as(usize, 0), j.retain.len);
+    // The same spend of its output 1 (node `s`) is retained, as a mint's would be.
+    const k = try judge(a, s, try spendOf(a, t, 1), &.{0});
+    try testing.expectEqualSlices(u32, &.{0}, k.retain);
+    try testing.expectEqualSlices(u32, &.{ 0, 1, 2 }, k.admit);
 }
 
 // --- P5: the manifest ---
@@ -685,7 +931,7 @@ fn jsonEql(x: std.json.Value, y: std.json.Value) bool {
     }
 }
 
-test "manifest: skein-overlay's rows in this app's name, then the three reads; the chain service, no requires; the topic and lookup declared" {
+test "manifest: skein-overlay's rows in this app's name, then the three reads; the chain service, no requires; nothing configured (root registers the topic and the lookup)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -708,14 +954,11 @@ test "manifest: skein-overlay's rows in this app's name, then the three reads; t
     _ = @embedFile("bin/opns-topic.wasm");
     _ = @embedFile("bin/opns-lookup.wasm");
 
-    // The topic and the lookup, declared (no root registration).
-    const cfg = j.get("config").?.object.get("overlay").?.object;
-    try testing.expectEqual(@as(usize, 1), cfg.get("topics").?.object.count());
-    try testing.expectEqualStrings("opns-topic", cfg.get("topics").?.object.get("tm_opns").?.string);
-    const lk = cfg.get("lookups").?.object;
-    try testing.expectEqual(@as(usize, 1), lk.count());
-    try testing.expectEqualStrings("opns-lookup", lk.get("ls_opns").?.object.get("program").?.string);
-    try testing.expectEqualStrings("tm_opns", lk.get("ls_opns").?.object.get("topics").?.array.items[0].string);
+    // Nothing configured, as skein-overlay's own manifest (0.29.0: the configuration serves no topic
+    // and no lookup; root registers tm_opns with opns-topic and ls_opns with opns-lookup).
+    try testing.expectEqual(@as(usize, 0), j.get("config").?.object.count());
+    try testing.expectEqual(@as(usize, 0), ov.get("config").?.object.count());
+    try testing.expectEqualStrings("0.2.0", j.get("version").?.string);
 
     // The routes: every row of skein-overlay's manifest, renamed, in its order; then this app's three.
     const rows = j.get("routes").?.array.items;
@@ -727,7 +970,16 @@ test "manifest: skein-overlay's rows in this app's name, then the three reads; t
             return error.TestUnexpectedResult;
         }
     }
-    // The submit row as the engine names it here.
+    // The submit row as the engine names it here; the sync summaries at /opns/totals (no /opns/anchors).
+    var totals = false;
+    for (rows) |r| if (r.object.get("path")) |p| {
+        try testing.expect(!std.mem.eql(u8, p.string, "/opns/anchors"));
+        if (std.mem.eql(u8, p.string, "/opns/totals")) {
+            totals = true;
+            try testing.expectEqualStrings("opns.overlay.totals", r.object.get("handler").?.string);
+        }
+    };
+    try testing.expect(totals);
     try testing.expectEqualStrings("/opns/submit", rows[0].object.get("path").?.string);
     try testing.expectEqualStrings("opns/chain", rows[0].object.get("callback").?.string);
     try testing.expectEqualStrings("opns.overlay.admits", rows[0].object.get("checks").?.array.items[0].string);

@@ -2,21 +2,41 @@
 //! pkg/opns/lookup.go (the index) and routes.go (the three reads), the baseline: a name's origin,
 //! the mining frontier, the bulk origins check. No current-holder tracking.
 //!
-//! Its index, under the head `<app>/ls_opns`, two maps (each key `0x00 ‖ text`, so the root's empty
-//! domain is a non-empty key):
+//! Its storage is its own FACTS (skein next, the overlay on facts: no maps, no head), emitted under
+//! the app (`<app>` = the app the engine names, "opns") and read back by exact name with the
+//! kernel's `events` (`Service.latest`). A later fact of a name replaces the earlier one; nothing is
+//! taken away: an undone entry is a later fact with another state.
 //!
-//!   names  name   → the name output's outpoint (36 bytes: txid internal ‖ vout big-endian,
-//!                   skein-sdk `store.outpointKey`) — written by `admitted` for an output that
-//!                   inscribes an `application/op-ns` name; removed by `rejected` when it is that output
-//!   mine   domain → the domain's LIVE node outpoint — written by `admitted` for each node output
-//!                   (the genesis output 0 is the root, domain ""); `spent` removes it only when it
-//!                   still names the spent output (the engine runs the spender's `admitted` first,
-//!                   skein-overlay calls.zig:181-202, so a restated node is kept); `rejected` removes
-//!                   the rejected transaction's nodes and puts back the nodes it gave back
+//!   <app>/ls_opns/name/<name>    {txid: <hex display>, vout, state: "admitted" | "reverted"}
+//!   <app>/ls_opns/node/<domain>  {txid, vout, state: "live" | "spent" | "reverted"}
+//!   <app>/ls_opns/root           the same, for the root (the empty domain: a fact name may not end
+//!                                in an empty segment)
+//!
+//! A mint is read BY POSITION (the owner, 2026-12-04; `contract.mint`, `contract.nodeAt`): the
+//! genesis's output 0 is the root; any other admitted transaction's output 0 is its node restated
+//! and output 1 the child node, each domain read from that output's own state (the covenant built
+//! both); output 2 is the name output and its name is output 1's domain. Output 2's script is never
+//! read (its lock is the miner's). A transaction whose output 0 or 1 does not decode as a node of
+//! the tree is no mint (nothing the covenant produces): no fact is written for its outputs and the
+//! step does not fail. So every name and domain in a fact name is the covenant's `[-0-9a-z]`
+//! (`validateChar`), a valid name segment; the root has its own name.
+//!
+//! The hooks (each runs in the engine's step; reads only the instance's own facts and blocks):
+//!   admitted  the genesis: root live (its output 0); a mint: node of output 0 live, node of output
+//!             1 live, name of output 1's domain admitted (output 2), each for the outputs admitted
+//!   spent     a node output (by position; its domain from its transaction, read from the
+//!             instance's blocks): spent, only when the latest fact of its domain names it and is
+//!             live (the engine runs the spender's `admitted` first, skein-overlay calls.zig, so a
+//!             restated node is kept)
+//!   rejected  the rejected transaction's nodes: reverted when the latest names them and is live;
+//!             its name: reverted when the latest names its output 2 and is admitted; each given-back
+//!             input (`svc.given_back`) that is a node by position: live again
 //!
 //! Go keeps append-only events and takes the latest (lookup.go:33-65, :106-176); on a chain without
 //! rejections the answers are the same (PP-3). Go has no root entry before the genesis is first spent;
-//! here the genesis output is the root frontier until then (PP-2).
+//! here the genesis output is the root frontier until then (PP-2). Go reads a name output's
+//! inscription; this reads the name from the child node (the same text on every mint the covenant
+//! made).
 //!
 //! Reads (read rows, any method; JSON as Go's Fiber routes answer, routes.go:34-151):
 //!   /opns/origin/<name>  200 {"name","outpoint":"<txid>.<vout>"} | 404 {"error":"Name not registered"}
@@ -26,9 +46,10 @@
 //!                        → 200 {"<txid>.<vout>": true, …} for those this overlay admitted (its fact
 //!                        `<app>/topic/output/<txid>.<vout>`, latest not `reverted`; PP-10)
 //!   an empty name: 400 {"error":"Missing name"}; a name with a `/`: 404 {"error":"Not found"}.
+//!   A name with a character outside `[-0-9a-z]` is read as absent (no fact of it can exist).
 //! BRC-24 (`/opns/lookup`, the engine's row): `{type: "origin", name}` → the name output;
 //! `{type: "mine", name}` → the frontier node; output-lists, each output with its BEEF (PP-6: skein has
-//! no "formula" answer). Anything else: BadQuery.
+//! no "formula" answer; the BEEF is the lookup contract's, built from the node). Anything else: BadQuery.
 const std = @import("std");
 const c = @import("chain");
 const lookup = @import("lookup");
@@ -36,104 +57,146 @@ const contract = @import("contract.zig");
 const sk = @import("overlay_sk");
 
 const Value = c.cbor.Value;
-/// A map's value (the MST's dag-cbor value).
-const MValue = c.store.MValue;
+const Entry = c.cbor.Entry;
 const Allocator = std.mem.Allocator;
 const Service = lookup.Service;
 const eql = std.mem.eql;
 
 pub const service_name = "ls_opns";
-pub const index_name = "ls_opns";
 
 pub const spec: lookup.Spec = .{
-    .maps = &.{ "names", "mine" },
-    .index = index_name,
     .answer = answer,
     .admitted = admitted,
     .spent = spent,
     .rejected = rejected,
 };
 
-/// A map key: 0x00 ‖ text.
-pub fn key(a: Allocator, text: []const u8) ![]const u8 {
-    return std.mem.concat(a, u8, &.{ &.{0x00}, text });
-}
-
-fn opValue(a: Allocator, txid: [32]u8, vout: u32) !MValue {
-    return .{ .bytes = try a.dupe(u8, &c.store.outpointKey(txid, vout)) };
-}
-
-fn isOp(v: ?MValue, txid: [32]u8, vout: u32) bool {
-    const x = v orelse return false;
-    return x == .bytes and eql(u8, x.bytes, &c.store.outpointKey(txid, vout));
-}
-
-/// An outpoint a map holds.
+/// An outpoint a fact names.
 pub const Outpoint = struct { txid: [32]u8, vout: u32 };
 
-fn opOf(v: MValue) !Outpoint {
-    if (v != .bytes) return error.BadIndex;
-    const o = try c.store.outpointOf(v.bytes);
-    return .{ .txid = o.txid, .vout = o.vout };
+/// Whether `text` is all the covenant's characters (`-`, `0-9`, `a-z`; opns.ts:93-104).
+fn covenantText(text: []const u8) bool {
+    for (text) |ch| switch (ch) {
+        '-', '0'...'9', 'a'...'z' => {},
+        else => return false,
+    };
+    return true;
+}
+
+/// The fact name of `domain`'s node: `<app>/ls_opns/root` for "", else `<app>/ls_opns/node/<domain>`.
+pub fn nodeName(a: Allocator, app: []const u8, domain: []const u8) ![]const u8 {
+    if (domain.len == 0) return std.fmt.allocPrint(a, "{s}/ls_opns/root", .{app});
+    return std.fmt.allocPrint(a, "{s}/ls_opns/node/{s}", .{ app, domain });
+}
+
+/// The fact name of `name`: `<app>/ls_opns/name/<name>`.
+pub fn nameName(a: Allocator, app: []const u8, name: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(a, "{s}/ls_opns/name/{s}", .{ app, name });
+}
+
+fn emitAt(a: Allocator, svc: *Service, name: []const u8, op: Outpoint, state: []const u8) !void {
+    try svc.emit(.{ .map = try a.dupe(Entry, &.{
+        .{ .key = "event", .value = .{ .text = name } },
+        .{ .key = "txid", .value = .{ .text = try a.dupe(u8, &c.header.toHex(op.txid)) } },
+        .{ .key = "vout", .value = .{ .uint = op.vout } },
+        .{ .key = "state", .value = .{ .text = state } },
+    }) });
+}
+
+/// A fact's latest record read back: the outpoint it names and its state; null when there is none.
+const Latest = struct { op: Outpoint, state: []const u8 };
+
+fn latestAt(svc: *Service, name: []const u8) !?Latest {
+    const r = (try svc.latest(name)) orelse return null;
+    const txid = c.header.fromHex(r.getText("txid") orelse return error.BadEvents) catch return error.BadEvents;
+    const vout = r.getUint("vout") orelse return error.BadEvents;
+    if (vout > std.math.maxInt(u32)) return error.BadEvents;
+    return .{ .op = .{ .txid = txid, .vout = @intCast(vout) }, .state = r.getText("state") orelse return error.BadEvents };
+}
+
+/// Whether the latest fact of `name` names `op` in `state`.
+fn latestIs(svc: *Service, name: []const u8, op: Outpoint, state: []const u8) !bool {
+    const e = (try latestAt(svc, name)) orelse return false;
+    return eql(u8, &e.op.txid, &op.txid) and e.op.vout == op.vout and eql(u8, e.state, state);
+}
+
+fn hasVout(outs: []const u32, v: u32) bool {
+    return std.mem.indexOfScalar(u32, outs, v) != null;
 }
 
 fn admitted(a: Allocator, svc: *Service, _: []const u8, tx: lookup.Tx, outs: []const u32, _: []const u32) anyerror!void {
-    for (outs) |vout| {
-        if (vout >= tx.tx.outputs.len) continue;
-        const script = tx.tx.outputs[vout].locking_script.bytes;
-        if (contract.isNode(tx.txid, vout, script)) |domain| {
-            try svc.map("mine").put(try key(a, domain), try opValue(a, tx.txid, vout));
-        } else if (contract.name(script)) |n| {
-            try svc.map("names").put(try key(a, n), try opValue(a, tx.txid, vout));
-        }
+    if (eql(u8, &tx.txid, &contract.genesis_txid)) {
+        if (hasVout(outs, contract.genesis_vout)) try emitAt(a, svc, try nodeName(a, svc.app, ""), .{ .txid = tx.txid, .vout = contract.genesis_vout }, "live");
+        return;
     }
+    // Not a mint (output 0 or 1 no node of the tree): nothing the covenant makes; nothing written.
+    const m = contract.mint(tx.tx.outputs) orelse return;
+    if (hasVout(outs, 0)) try emitAt(a, svc, try nodeName(a, svc.app, m.node), .{ .txid = tx.txid, .vout = 0 }, "live");
+    if (hasVout(outs, 1)) try emitAt(a, svc, try nodeName(a, svc.app, m.child), .{ .txid = tx.txid, .vout = 1 }, "live");
+    if (hasVout(outs, 2)) try emitAt(a, svc, try nameName(a, svc.app, m.child), .{ .txid = tx.txid, .vout = 2 }, "admitted");
 }
 
-/// The node domain of the output `op`, read from its transaction in the store, or null.
+/// The node domain of the output `op` by position (its transaction read from the instance's
+/// blocks), or null.
 fn nodeDomain(svc: *Service, op: Outpoint) !?[]const u8 {
+    if (eql(u8, &op.txid, &contract.genesis_txid)) return if (op.vout == contract.genesis_vout) "" else null;
+    if (op.vout > 1) return null; // output 2 and later are never nodes: their transaction is not read
     const src = try svc.tx(&c.store.hashCid(.tx, op.txid));
-    if (op.vout >= src.tx.outputs.len) return null;
-    return contract.isNode(op.txid, op.vout, src.tx.outputs[op.vout].locking_script.bytes);
+    return contract.nodeAt(op.txid, src.tx.outputs, op.vout);
 }
 
 fn spent(a: Allocator, svc: *Service, _: []const u8, op: lookup.Outpoint, _: lookup.Tx) anyerror!void {
-    const domain = (try nodeDomain(svc, .{ .txid = op.txid, .vout = op.vout })) orelse return;
-    const k = try key(a, domain);
-    if (isOp(try svc.map("mine").get(k), op.txid, op.vout)) _ = try svc.map("mine").remove(k);
+    const o: Outpoint = .{ .txid = op.txid, .vout = op.vout };
+    const domain = (try nodeDomain(svc, o)) orelse return;
+    const n = try nodeName(a, svc.app, domain);
+    if (try latestIs(svc, n, o, "live")) try emitAt(a, svc, n, o, "spent");
 }
 
 fn rejected(a: Allocator, svc: *Service, _: []const u8, tx: lookup.Tx) anyerror!void {
-    for (tx.tx.outputs, 0..) |o, i| {
-        const vout: u32 = @intCast(i);
-        const script = o.locking_script.bytes;
-        const m: []const u8, const text = if (contract.isNode(tx.txid, vout, script)) |d| .{ "mine", d } else if (contract.name(script)) |n| .{ "names", n } else continue;
-        const k = try key(a, text);
-        if (isOp(try svc.map(m).get(k), tx.txid, vout)) _ = try svc.map(m).remove(k);
+    for ([_]u32{ 0, 1 }) |vout| {
+        const domain = contract.nodeAt(tx.txid, tx.tx.outputs, vout) orelse continue;
+        const n = try nodeName(a, svc.app, domain);
+        const o: Outpoint = .{ .txid = tx.txid, .vout = vout };
+        if (try latestIs(svc, n, o, "live")) try emitAt(a, svc, n, o, "reverted");
     }
+    if (!eql(u8, &tx.txid, &contract.genesis_txid)) if (contract.mint(tx.tx.outputs)) |m| {
+        const n = try nameName(a, svc.app, m.child);
+        const o: Outpoint = .{ .txid = tx.txid, .vout = 2 };
+        if (try latestIs(svc, n, o, "admitted")) try emitAt(a, svc, n, o, "reverted");
+    };
     for (svc.given_back orelse &.{}) |i| {
         if (i >= tx.tx.inputs.len) continue;
         const po = tx.tx.inputs[i].previous_outpoint;
-        const domain = (try nodeDomain(svc, .{ .txid = po.txid.bytes, .vout = po.index })) orelse continue;
-        try svc.map("mine").put(try key(a, domain), try opValue(a, po.txid.bytes, po.index));
+        const o: Outpoint = .{ .txid = po.txid.bytes, .vout = po.index };
+        const domain = (try nodeDomain(svc, o)) orelse continue;
+        try emitAt(a, svc, try nodeName(a, svc.app, domain), o, "live");
     }
 }
 
-/// The name output of `name`, or null (Go's `Origin`).
+/// The name output of `name`, or null (Go's `Origin`): the latest fact of the name, admitted.
 pub fn origin(a: Allocator, svc: *Service, name: []const u8) !?Outpoint {
-    const v = (try svc.map("names").get(try key(a, name))) orelse return null;
-    return try opOf(v);
+    if (name.len == 0 or !covenantText(name)) return null;
+    const e = (try latestAt(svc, try nameName(a, svc.app, name))) orelse return null;
+    return if (eql(u8, e.state, "admitted")) e.op else null;
+}
+
+/// The live node of `domain`, or null.
+pub fn liveNode(a: Allocator, svc: *Service, domain: []const u8) !?Outpoint {
+    if (!covenantText(domain)) return null;
+    const e = (try latestAt(svc, try nodeName(a, svc.app, domain))) orelse return null;
+    return if (eql(u8, e.state, "live")) e.op else null;
 }
 
 /// The mining frontier of `name` (Go's `Mine`, lookup.go:145-176): null when a node of `name` itself
-/// exists (taken); else the live node of its longest proper prefix, down to the root "", or null.
+/// is live (taken); else the live node of its longest proper prefix, down to the root "", or null.
 pub const Frontier = struct { outpoint: Outpoint, domain: []const u8 };
 
 pub fn frontier(a: Allocator, svc: *Service, name: []const u8) !?Frontier {
-    if (try svc.map("mine").has(try key(a, name))) return null;
+    if (try liveNode(a, svc, name) != null) return null;
     var n = name.len;
     while (n > 0) {
         n -= 1;
-        if (try svc.map("mine").get(try key(a, name[0..n]))) |v| return .{ .outpoint = try opOf(v), .domain = name[0..n] };
+        if (try liveNode(a, svc, name[0..n])) |o| return .{ .outpoint = o, .domain = name[0..n] };
     }
     return null;
 }
@@ -153,7 +216,7 @@ fn answer(a: Allocator, svc: *Service, _: *lookup.Chain, query: Value) anyerror!
 }
 
 pub fn metadata(_: Allocator, _: []const u8) !lookup.Metadata {
-    return .{ .name = "OpNS", .short_description = "OpNS: a name's origin and the mining frontier", .version = "0.1.0" };
+    return .{ .name = "OpNS", .short_description = "OpNS: a name's origin and the mining frontier", .version = "0.2.0" };
 }
 
 pub fn documentation(_: Allocator, _: []const u8) ![]const u8 {
@@ -317,10 +380,9 @@ fn run(a: Allocator) anyerror!void {
     };
     const req = try sk.callArg(a, in);
     const app = appOfRead(req);
-    var svc = try Service.loadIndex(a, sk.store(), service_name, index_name, spec.maps, try sk.head(a, try lookup.headName(a, app, index_name)));
-    svc.kernel = ReadKernel.kernel;
-    svc.app = app;
-    // A read row's handler answers {status, type, body} itself. These reads open no chain state.
+    var svc: Service = .{ .arena = a, .store = sk.store(), .name = service_name, .kernel = ReadKernel.kernel, .app = app };
+    // A read row's handler answers {status, type, body} itself. These reads read only the
+    // instance's own facts (no node, no chain state).
     try sk.answer(a, try route(a, &svc, req));
 }
 

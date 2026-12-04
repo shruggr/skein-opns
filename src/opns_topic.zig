@@ -8,10 +8,13 @@
 //!    Why MissingParents and not a decline (skein-overlay WP-O4): a decline is recorded at the
 //!    callback and the overlay's check then refuses that transaction for good; MissingParents records
 //!    nothing (the check answers 422 Unknown, the sender sends the parent first).
-//! 3. For each previous coin whose source output decodes as a node of this tree, or whose source
-//!    transaction is the genesis (Go compares the txid only, topic.go:57): retain that coin and admit
-//!    outputs 0, 1, 2 (the restated node, the child node, the name). Other previous coins (a name
-//!    output being spent) are consumed and not retained.
+//! 3. For each previous coin that is a node BY POSITION — the genesis output (genesis txid, vout 0),
+//!    or output 0 or 1 of its transaction whose script decodes as a node of this tree — retain that
+//!    coin and admit outputs 0, 1, 2 (the restated node, the child node, the name). Other previous
+//!    coins are consumed and not retained: a coin at output 2 is a name output being spent, whatever
+//!    its script looks like (its lock is the miner's and may start like a node; the owner,
+//!    2026-12-04: a mint is read by position). Go compares the genesis txid only and decodes any
+//!    output (topic.go:44-62); this is narrower.
 //!
 //! No proof-of-work check (PP-9): the covenant enforces it on an unmined mint, a block on a mined one;
 //! Go checks neither.
@@ -32,15 +35,17 @@ pub fn identify(a: std.mem.Allocator, call: topic.Call) anyerror!topic.Instructi
     for (call.previous_coins) |vin| {
         if (vin >= call.tx.inputs.len) continue;
         const src = call.sourceOutput(vin) orelse continue;
-        const from_genesis = std.mem.eql(u8, &call.tx.inputs[vin].previous_outpoint.txid.bytes, &contract.genesis_txid);
-        if (contract.decode(src.locking_script.bytes) != null or from_genesis) try retain.append(a, vin);
+        const po = call.tx.inputs[vin].previous_outpoint;
+        const genesis_output = std.mem.eql(u8, &po.txid.bytes, &contract.genesis_txid) and po.index == contract.genesis_vout;
+        const node_position = po.index == 0 or po.index == 1;
+        if (genesis_output or (node_position and contract.decode(src.locking_script.bytes) != null)) try retain.append(a, vin);
     }
     if (retain.items.len == 0) return .{};
     return .{ .outputs_to_admit = &.{ 0, 1, 2 }, .coins_to_retain = retain.items };
 }
 
 pub fn metadata(_: std.mem.Allocator, _: []const u8) !topic.Metadata {
-    return .{ .name = "OpNS", .short_description = "OpNS names: the mint transactions of the mainnet OpNS tree", .version = "0.1.0" };
+    return .{ .name = "OpNS", .short_description = "OpNS names: the mint transactions of the mainnet OpNS tree", .version = "0.2.0" };
 }
 
 pub fn documentation(_: std.mem.Allocator, _: []const u8) ![]const u8 {
@@ -52,7 +57,9 @@ pub fn documentation(_: std.mem.Allocator, _: []const u8) ![]const u8 {
     \\
     \\- the genesis transaction: output 0, the root node;
     \\- a transaction that spends a node of the tree admitted here: outputs 0 (the node restated),
-    \\  1 (the child node) and 2 (the name inscription), the node coin retained;
+    \\  1 (the child node) and 2 (the name inscription), the node coin retained. A node is read by
+    \\  position: the genesis output, or output 0 or 1 of a mint (decoding as a node of the tree);
+    \\  an output 2 is a name output, never a node, whatever its script;
     \\- a transaction spending nothing admitted here whose input 0 cannot be read yet: not judged
     \\  (MissingParents, naming input 0's source); send that parent first.
     \\

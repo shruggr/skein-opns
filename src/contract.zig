@@ -69,24 +69,33 @@ pub fn decode(script: []const u8) ?State {
     return s;
 }
 
-/// The domain of the node output `txid:vout`: its decoded domain, or "" for the genesis output (the
-/// root, PP-2), or null when it is no node of this tree.
-pub fn isNode(txid: [32]u8, vout: u32, script: []const u8) ?[]const u8 {
-    if (decode(script)) |s| return s.domain;
-    if (std.mem.eql(u8, &txid, &genesis_txid) and vout == genesis_vout and state(script) != null) return "";
-    return null;
+/// A mint read BY POSITION (the owner, 2026-12-04: "Each transaction is only a single name, and the
+/// covenant enforces it"): output 0 is the node restated, output 1 the child node, each decoding as a
+/// node of this tree (the covenant builds both in full, opns.ts:67-81); output 2 is the name output and
+/// its name is output 1's domain. Output 2's script is never parsed: its lock comes first and is the
+/// miner's, unconstrained, so it can carry an `ord` envelope or a node-looking state of its own. The
+/// covenant's characters (`validateChar`, opns.ts:93-104: `-`, `0-9`, `a-z`) make every domain here
+/// `[-0-9a-z]*`, output 1's never empty (output 0's domain plus one character).
+pub const Mint = struct { node: []const u8, child: []const u8 };
+
+/// The mint `outputs` (a transaction's outputs) make, or null: output 0 or 1 missing or not a node of
+/// this tree (nothing the covenant produces).
+pub fn mint(outputs: anytype) ?Mint {
+    if (outputs.len < 2) return null;
+    const n0 = decode(outputs[0].locking_script.bytes) orelse return null;
+    const n1 = decode(outputs[1].locking_script.bytes) orelse return null;
+    return .{ .node = n0.domain, .child = n1.domain };
 }
 
-/// The content type of a name output's inscription (the covenant's `buildInscription`, report 01 §1.2).
-pub const name_type = "application/op-ns";
-/// The longest name the lookup indexes (1sat-stack lookup.go:20 `maxEventValueLen`).
-pub const max_name = 256;
-
-/// The name a name output inscribes: its `ord` envelope's content when the content type is
-/// `application/op-ns` and it is at most 256 bytes (1sat-stack lookup.go:55), else null.
-pub fn name(script: []const u8) ?[]const u8 {
-    const e = ins.envelope(script) orelse return null;
-    const ct = e.content_type orelse return null;
-    if (!std.mem.eql(u8, ct, name_type) or e.content.len > max_name) return null;
-    return e.content;
+/// The domain of the node at output `vout` of the transaction `txid` (its `outputs`), by position:
+/// the genesis's output 0 → "" (the root, PP-2); output 0 or 1 of a mint → that node's domain; else
+/// null (output 2 is never a node, whatever its script).
+pub fn nodeAt(txid: [32]u8, outputs: anytype, vout: u32) ?[]const u8 {
+    if (std.mem.eql(u8, &txid, &genesis_txid)) return if (vout == genesis_vout) "" else null;
+    const m = mint(outputs) orelse return null;
+    return switch (vout) {
+        0 => m.node,
+        1 => m.child,
+        else => null,
+    };
 }

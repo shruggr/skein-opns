@@ -1,27 +1,13 @@
 {
   "kind": "app",
   "name": "opns",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "programs": {
     "overlay": "bin/overlay.wasm",
     "opns-topic": "bin/opns-topic.wasm",
     "opns-lookup": "bin/opns-lookup.wasm"
   },
-  "config": {
-    "overlay": {
-      "topics": {
-        "tm_opns": "opns-topic"
-      },
-      "lookups": {
-        "ls_opns": {
-          "program": "opns-lookup",
-          "topics": [
-            "tm_opns"
-          ]
-        }
-      }
-    }
-  },
+  "config": {},
   "roles": {},
   "routes": [
     {
@@ -126,9 +112,9 @@
     },
     {
       "kind": "read",
-      "path": "/opns/anchors",
+      "path": "/opns/totals",
       "role": "anyone",
-      "handler": "opns.overlay.anchors"
+      "handler": "opns.overlay.totals"
     },
     {
       "kind": "read",
@@ -166,5 +152,5 @@
   "services": [
     "chain"
   ],
-  "description": "OpNS (the mainnet tree, genesis 58b7558ea379f24266c7e2f5fe321992ad9a724fd7a87423ba412677179ccb25_0) on skein-overlay's engine (its program overlay, carried under this app's name; skein next). The topic tm_opns (program opns-topic) admits the genesis's output 0 and, for a transaction spending a node of the tree admitted here, outputs 0, 1, 2 (the node restated, the child node, the name); a transaction spending nothing admitted here whose input 0 cannot be read is not judged (MissingParents naming it: the overlay's check answers 422 Unknown, nothing recorded). The lookup ls_opns (program opns-lookup) keeps a name's origin and the mining frontier. The overlay's rows in this app's name: /opns/submit and /opns/sync (no handler; checks opns.overlay.admits then chain.beef; callback opns/chain; answers /opns/submitted, /opns/synced), the event row opns/chain (service chain), root's /opns/register etc., and the reads /opns/lookup (BRC-24: {type: origin | mine, name}), /opns/listTopicManagers, /opns/listLookupServiceProviders, the documentation reads, /opns/holds, /opns/anchors, /opns/admitted, /opns/syncFrame. This app's reads (as 1sat-stack's OpNS routes answer): /opns/origin/<name> \u2192 {name, outpoint: <txid>.<vout>} | 404 {error: Name not registered}; /opns/mine/<name> \u2192 {outpoint, domain} (the live node of the longest existing prefix) | 404 {error: No outpoint found} (taken, or nothing on its path); POST /opns/origins [<txid>_<vout> | <txid>.<vout>, \u2026] \u2192 {<txid>.<vout>: true} for those admitted here. The instance holds no chain app: it asks the kernel's chain service (services: [chain])."
+  "description": "OpNS (the mainnet tree, genesis 58b7558ea379f24266c7e2f5fe321992ad9a724fd7a87423ba412677179ccb25_0) on skein-overlay's engine (its program overlay, carried under this app's name; skein next, the overlay on facts). Nothing is configured: the topic and the lookup are served only once root registers them, with root's signed /opns/register {topic: tm_opns, program: opns-topic} and /opns/registerLookup {service: ls_opns, program: opns-lookup, topics: [tm_opns]}. The topic tm_opns admits the genesis's output 0 and, for a transaction spending a node of the tree admitted here, outputs 0, 1, 2 (the node restated, the child node, the name); a node is read by position (the genesis output, or output 0 or 1 of a mint decoding as a node of the tree; an output 2 is never a node); a transaction spending nothing admitted here whose input 0 cannot be read is not judged (MissingParents naming it: the overlay's check answers 422 Unknown, nothing recorded). The lookup ls_opns keeps its own facts, read by position: opns/ls_opns/name/<name> {txid, vout, state: admitted | reverted} (the name is output 1's domain, the name output is output 2), opns/ls_opns/node/<domain> and opns/ls_opns/root {txid, vout, state: live | spent | reverted}; a later fact of a name replaces the earlier one. The overlay's rows in this app's name: /opns/submit and /opns/sync (no handler; checks opns.overlay.admits then chain.beef; callback opns/chain; answers /opns/submitted, /opns/synced), the event row opns/chain (service chain), root's /opns/register etc., and the reads /opns/lookup (BRC-24: {type: origin | mine, name}), /opns/listTopicManagers, /opns/listLookupServiceProviders, the documentation reads, /opns/holds, /opns/totals (the sync summaries), /opns/admitted, /opns/syncFrame. This app's reads (as 1sat-stack's OpNS routes answer): /opns/origin/<name> \u2192 {name, outpoint: <txid>.<vout>} | 404 {error: Name not registered}; /opns/mine/<name> \u2192 {outpoint, domain} (the live node of the longest existing prefix) | 404 {error: No outpoint found} (taken, or nothing on its path); POST /opns/origins [<txid>_<vout> | <txid>.<vout>, \u2026] \u2192 {<txid>.<vout>: true} for those admitted here. The instance holds no chain app: it asks the kernel's chain service (services: [chain])."
 }
