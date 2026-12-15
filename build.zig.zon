@@ -1,10 +1,11 @@
 .{
     .name = .skein_opns,
-    .version = "0.1.0",
+    .version = "0.3.0",
     .minimum_zig_version = "0.16.0",
     .fingerprint = 0x2b9c31e7f7557395,
     .dependencies = .{
-        // The topic and lookup contracts and the engine; the SDK (chain, sk, cbor) comes through it.
+        // The overlay's modules `topic` and `lookup`; the SDK (cbor, sk, chain, inscription) comes
+        // through it.
         // skein next: the local skein-overlay worktree (branch `next`), a path dependency while `next`
         // is local; a URL+hash pin when it is released.
         .skein_overlay = .{ .path = "../wt-skein-overlay-next" },
