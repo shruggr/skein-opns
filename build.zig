@@ -14,6 +14,7 @@ const std = @import("std");
 /// The app's programs: name and root source (etc/app.json `programs`).
 const programs = [_][2][]const u8{
     .{ "topic", "src/topic.zig" },
+    .{ "lookup", "src/lookup.zig" },
 };
 
 /// The modules a program or the tests import, for one target. The SDK is asked for with the SAME

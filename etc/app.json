@@ -3,10 +3,11 @@
   "name": "opns",
   "version": "0.3.0",
   "programs": {
-    "topic": "bin/topic.wasm"
+    "topic": "bin/topic.wasm",
+    "lookup": "bin/lookup.wasm"
   },
   "config": {},
   "roles": {},
   "routes": [],
-  "description": "OpNS, the mainnet name tree (genesis 58b7558ea379f24266c7e2f5fe321992ad9a724fd7a87423ba412677179ccb25_0), as a topic manager the overlay app runs. Install it beside the chain app and the overlay app. Root registers it with /overlay/register {topic: tm_opns, program: opns.topic}. The topic admits the genesis's output 0, and outputs 0, 1, 2 of a transaction spending a mine the topic holds."
+  "description": "OpNS, the mainnet name tree (genesis 58b7558ea379f24266c7e2f5fe321992ad9a724fd7a87423ba412677179ccb25_0), as a topic manager and a lookup service the overlay app runs. Install it beside the chain app and the overlay app. Root registers them with /overlay/register {topic: tm_opns, program: opns.topic} and /overlay/registerLookup {service: ls_opns, program: opns.lookup}. The topic admits the genesis's output 0, and outputs 0, 1, 2 of a transaction spending a mine the topic holds. The lookup states opns/name/<name> and opns/mine/<prefix> (the root: opns/mine), each {txid, vout}. It answers {type: name | mine, name} through /overlay/lookup."
 }

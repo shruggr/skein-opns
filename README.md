@@ -1,64 +1,56 @@
 # skein-opns
 
-The OpNS overlay as an app on skein next: a topic manager (`tm_opns`) and a lookup service (`ls_opns`)
-over skein-overlay's engine, for the one mainnet OpNS tree (genesis
-`58b7558ea379f24266c7e2f5fe321992ad9a724fd7a87423ba412677179ccb25_0`). Plan:
-agent-env `plans/opns-overlay/plan-opns-app-2.md`.
+OpNS on skein next: the app `opns` (0.3.0), a topic manager and a lookup service that skein-overlay's
+overlay app runs, for the one mainnet OpNS tree (genesis
+`58b7558ea379f24266c7e2f5fe321992ad9a724fd7a87423ba412677179ccb25_0`). It is the base: the mint tree.
+Following a name after its mint is not part of it.
 
 LOCAL ONLY on `next`: no remote; skein-overlay is a path dependency (`../wt-skein-overlay-next`).
 
-- `zig build test` — the native tests; also checks that `bin/overlay.wasm` is skein-overlay's committed
-  engine (`zig build bin` copies it again when skein-overlay's changes).
-- `zig build bin` — the app's programs into `bin/`, and `bin/overlay.wasm` copied from the skein_overlay
-  dependency (committed; a fresh build leaves the tree clean).
-- `zig build dist` — `zig-out/dist/opns/`: `etc/app.json` and `bin/*.wasm` only, the clean folder an image's
-  `etc/apps.json` installs (the Go host hashes every file of an install entry and refuses a symlink).
-- `src/contract.zig` — the tree's constants (genesis, difficulty, contract prefix), all in one place.
-- `src/opns_topic.zig` (`tm_opns`), `src/opns_lookup.zig` (`ls_opns`; reads `/opns/origin/<name>`,
-  `/opns/mine/<name>`, `POST /opns/origins`), `etc/app.json` (skein-overlay's rows in this app's name;
-  nothing configured).
-- `ls_opns` keeps only facts (the overlay on facts): `opns/ls_opns/name/<name>`, `opns/ls_opns/node/<domain>`,
-  `opns/ls_opns/root`, each `{txid, vout, state}`; a later fact of a name replaces the earlier one. A mint is
-  read by position: output 0 the node restated, output 1 the child node, output 2 the name (output 1's
-  domain); output 2's script is never read.
-- `src/fixtures/opns/` — 33 mainnet transactions (see its `SOURCE`).
+## The app
 
-## A working instance with skein's binary (skein `next` gohost, as built)
-
-`image/` is the instance's image: the default image's rows (`etc/routes.json`, `etc/config.json`: the
-kernel's operations and the claim row, copied from skein `images/default`) and `etc/apps.json`
-installing `../zig-out/dist/opns` (the clean folder `zig build dist` writes). The chain node is another
-instance, made from a node image whose `etc/apps.json` installs a clean skein-chain folder (`etc/` and
-`bin/chain.wasm` only; skein-chain now ships one: its `image/` and `zig build dist`).
+An instance installs the chain app, the overlay app (unchanged) and this app. Root registers the
+programs with the overlay as `<app>.<program>`:
 
 ```
-zig build dist                                   # here: zig-out/dist/opns
-(cd <skein>/gohost && CGO_ENABLED=0 go build -o ~/bin/skein ./cmd/skein)
-mkdir -p /tmp/node/etc && cp <skein>/images/default/etc/*.json /tmp/node/etc/
-echo '{"install": ["/abs/path/to/a/clean/skein-chain"]}' > /tmp/node/etc/apps.json
-skein run -home ~/.skein-opns/regtest -node-image /tmp/node &   # listens on 127.0.0.1:8080
-skein create -home ~/.skein-opns/regtest opns "$PWD/image"
-curl http://127.0.0.1:8080/@opns/opns/mine/b
-curl -H 'Host: opns.localhost' http://127.0.0.1:8080/opns/mine/b
+/overlay/register        {topic: tm_opns, program: opns.topic}
+/overlay/registerLookup  {service: ls_opns, program: opns.lookup}
 ```
 
-The topic and the lookup are served only once root registers them (the manifest configures nothing).
-After `skein create`, three BRC-104 signed POSTs to the instance (at its host name `opns.localhost`, with
-go-sdk's `authhttp.AuthFetch` or any BRC-104 client), bodies dag-cbor: `/kernel/claim` `{}` (the first
-signed request makes its sender root); `/opns/register` `{"topic": "tm_opns", "program": "opns-topic"}`;
-`/opns/registerLookup` `{"service": "ls_opns", "program": "opns-lookup", "topics": ["tm_opns"]}`. Then
-`/opns/listTopicManagers` lists `tm_opns` and `/opns/mine/b` answers 404 until the genesis is submitted to
-`/opns/submit`.
+- **`topic`** (`tm_opns`, `src/topic.zig`). It admits the genesis's output 0. For a transaction that
+  spends a mine the topic holds, it admits outputs 0, 1, 2 (the mine restated, the child mine, the
+  name) and retains the mine. Anything else has nothing to do with the topic. It reads outputs by
+  position and reads no script. The covenant and its proof of work are checked by the chain app's
+  check `chain.beef`. The topic states no facts.
+- **`lookup`** (`ls_opns`, `src/lookup.zig`). It states its own facts, each `{txid: 32 bytes (internal
+  order), vout}`:
+  - `opns/name/<name>`: the name's outpoint (the mint's output 2);
+  - `opns/mine/<prefix>`: the mine's outpoint as it stands now (`opns/mine` for the root).
 
-That is the stock binary on regtest, fed headers by hand. The OpNS host for a real network is
-`skein-opns` below.
+  It states them only when an output of `tm_opns` is admitted, and writes nothing on a spend or a
+  rollback. A version counts when the overlay's `overlay/admit/tm_opns/<txid>` of its transaction is
+  not the zero hash. A read takes the newest version that counts.
+- **The reads**, through `POST /overlay/lookup {service: "ls_opns", query}`:
+  - `{type: "name", name}`: the name's output, or none;
+  - `{type: "mine", name}`: if the name is mined, its output (index 2); otherwise the mine of its
+    longest standing prefix (index 0 or 1), its context the prefix; otherwise none.
 
-## The OpNS host: `skein-opns`
+  The overlay adds each output's BEEF.
+- `src/contract.zig`: the tree's constants (genesis, difficulty, contract prefix) and the decoder.
+- `src/fixtures/opns/`: 33 mainnet transactions (see its `SOURCE`).
 
-`server/` is the Go module of the OpNS host, `server/cmd/skein-opns`: skein's host with the chain
-node, the `opns` instance, a header follower (go-chaintracks' client against a chaintracks service)
-and an importer (go-overlay-services' sync client against an existing Go overlay, a 1sat stack).
-`deploy/README.md` says how an admin stands it up for a network (the home `~/.skein-opns/<network>`,
-the two images with root granted to the host's own key, the header and import sources).
-`cd server && go test ./...` with `SKEIN_CHAIN_DIR` (a skein-chain folder after `zig build dist`) and
-`SKEIN_OPNS_DIR` (this folder after `zig build dist`) runs `TestBinaryOpNS` against the built binary.
+The host binary (`server/`), its deployment notes (`deploy/`) and `image/` in this repository are from
+the earlier version and are not part of this one.
+
+## Build
+
+Zig 0.16.0 (`mise.toml`).
+
+```
+zig build bin    # bin/{topic,lookup}.wasm (committed; reproducible)
+zig build test   # the native tests over the fixtures
+zig build dist   # zig-out/dist/opns/: etc/app.json and bin/*.wasm, the install folder
+```
+
+The Go host's end-to-end test (skein `gohost/host`, `TestOverlayOpNS`) runs it with `SKEIN_OPNS_DIR`
+naming this folder and `SKEIN_OVERLAY_DIR` naming skein-overlay's.

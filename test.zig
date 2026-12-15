@@ -12,9 +12,11 @@ const w = @import("chain");
 const cbor = @import("cbor");
 const sk = @import("sk");
 const topic = @import("topic");
+const lookup = @import("lookup");
 const ins = @import("inscription");
 const contract = @import("src/contract.zig");
 const opns_topic = @import("src/topic.zig");
+const opns_lookup = @import("src/lookup.zig");
 
 const bsvz = w.bsvz;
 const Value = cbor.Value;
@@ -395,8 +397,140 @@ fn play(k: *Kernel, raw: []const u8) !Played {
     return .{ .txid = txid, .took = took, .outputs = outputs, .retained = retained, .removed = removed.items };
 }
 
-/// The lookup services told of a transaction the topic took (none yet: the topic alone).
-fn told(_: *Kernel, _: [32]u8, _: Tx, _: []const u32, _: []const u32, _: Value) !void {}
+const SERVICE = "ls_opns";
+
+fn hexValue(a: Allocator, txid: [32]u8) !Value {
+    return cbor.string(try a.dupe(u8, &hexOf(txid)));
+}
+
+/// ls_opns told of a transaction the topic took (skein-overlay src/calls.zig `admitted`): each output
+/// admitted (`outputAdmittedByTopic`), then each previous coin spent (`outputSpent`).
+fn told(k: *Kernel, txid: [32]u8, tx: Tx, outputs: []const u32, previous: []const u32, beef: Value) !void {
+    const a = k.a;
+    for (outputs) |v| {
+        var m = cbor.MapBuilder.init(a);
+        try m.put("service", cbor.string(SERVICE));
+        try m.put("topic", cbor.string(TOPIC));
+        try m.put("txid", try hexValue(a, txid));
+        try m.put("outputIndex", cbor.int(v));
+        try m.put("beef", beef);
+        _ = try lookup.handle(k, opns_lookup, "outputAdmittedByTopic", m.value());
+    }
+    for (previous) |i| {
+        const op = tx.inputs[i].previous_outpoint;
+        var m = cbor.MapBuilder.init(a);
+        try m.put("service", cbor.string(SERVICE));
+        try m.put("topic", cbor.string(TOPIC));
+        try m.put("txid", try hexValue(a, op.txid.bytes));
+        try m.put("outputIndex", cbor.int(op.index));
+        try m.put("spendingTxid", try hexValue(a, txid));
+        try m.put("inputIndex", cbor.int(i));
+        try m.put("beef", beef);
+        _ = try lookup.handle(k, opns_lookup, "outputSpent", m.value());
+    }
+}
+
+/// ROLLBACK as skein-overlay's src/submit.zig `rollback` ends: the admit fact to the dag-cbor zero
+/// hash, then ls_opns told `transactionRolledBack` (the coins given back named).
+fn rollback(k: *Kernel, raw: []const u8) !void {
+    const a = k.a;
+    const tx = try Tx.parse(a, raw);
+    const txid = w.beef.txidOf(raw);
+    const outs = (try liveAdmit(k, txid)) orelse return error.TestNotHeld;
+    k.tick += 1;
+    try k.stateId(try admitName(a, txid), sk.Id.zero(.dag_cbor));
+    const gb = try a.alloc(Value, tx.inputs.len);
+    for (tx.inputs, gb) |in, *x| {
+        var m = cbor.MapBuilder.init(a);
+        try m.put("txid", try hexValue(a, in.previous_outpoint.txid.bytes));
+        try m.put("outputIndex", cbor.int(in.previous_outpoint.index));
+        x.* = m.value();
+    }
+    var m = cbor.MapBuilder.init(a);
+    try m.put("service", cbor.string(SERVICE));
+    try m.put("topic", cbor.string(TOPIC));
+    try m.put("txid", try hexValue(a, txid));
+    try m.put("outputs", try uintValues(a, outs));
+    try m.put("givenBack", .{ .array = gb });
+    _ = try lookup.handle(k, opns_lookup, "transactionRolledBack", m.value());
+}
+
+/// RESTORE as skein-overlay's src/submit.zig `restore`: the admit fact's earlier content again (its
+/// row's ID), then ls_opns told as an admission again.
+fn restore(k: *Kernel, raw: []const u8) !void {
+    const a = k.a;
+    const tx = try Tx.parse(a, raw);
+    const txid = w.beef.txidOf(raw);
+    const name = try admitName(a, txid);
+    var held: ?Row = null;
+    for (k.rows.items) |r| if (eql(u8, r.name, name) and r.record != .null) {
+        held = r;
+    };
+    const h = held orelse return error.TestNeverHeld;
+    k.tick += 1;
+    try k.land(name, h.record, h.id);
+    var prev: std.ArrayList(u32) = .empty;
+    for (tx.inputs, 0..) |in, i| {
+        const outs = (try liveAdmit(k, in.previous_outpoint.txid.bytes)) orelse continue;
+        if (std.mem.indexOfScalar(u32, outs, in.previous_outpoint.index) != null) try prev.append(a, @intCast(i));
+    }
+    try told(k, txid, tx, try uintsOf(a, h.record.get("outputsToAdmit")), prev.items, try beefObject(a, raw));
+}
+
+/// One output of a lookup answer.
+const Got = struct { txid: [32]u8, vout: u32, context: ?[]const u8 };
+
+/// `lookup {service, query: {type, name}}` (what /overlay/lookup calls): the output-list's outputs.
+fn ask(k: *Kernel, typ: []const u8, name: []const u8) ![]const Got {
+    const a = k.a;
+    var q = cbor.MapBuilder.init(a);
+    try q.put("type", cbor.string(typ));
+    try q.put("name", cbor.string(name));
+    var arg = cbor.MapBuilder.init(a);
+    try arg.put("service", cbor.string(SERVICE));
+    try arg.put("query", q.value());
+    const ans = try lookup.handle(k, opns_lookup, "lookup", arg.value());
+    try testing.expectEqualStrings("output-list", Value.str(ans.get("type")).?);
+    const outs = ans.get("outputs").?.array;
+    const got = try a.alloc(Got, outs.len);
+    for (outs, got) |o, *g| g.* = .{
+        .txid = try hdr.fromHex(Value.str(o.get("txid")).?),
+        .vout = @intCast(Value.intOf(o.get("outputIndex")).?),
+        .context = Value.bytesOf(o.get("context")),
+    };
+    return got;
+}
+
+/// The answer is exactly `<fixture p>.<vout>` with `context` (null: none).
+fn expectOne(got: []const Got, txid: [32]u8, vout: u32, context: ?[]const u8) !void {
+    try testing.expectEqual(@as(usize, 1), got.len);
+    try testing.expectEqualSlices(u8, &txid, &got[0].txid);
+    try testing.expectEqual(vout, got[0].vout);
+    if (context) |x| try testing.expectEqualStrings(x, got[0].context.?) else try testing.expect(got[0].context == null);
+}
+
+fn expectNone(got: []const Got) !void {
+    try testing.expectEqual(@as(usize, 0), got.len);
+}
+
+/// Every version of the fact `name` as {txid, vout}, oldest first.
+fn versionsOf(k: *Kernel, name: []const u8) ![]const Out {
+    var o: std.ArrayList(Out) = .empty;
+    for (k.rows.items) |r| if (eql(u8, r.name, name)) {
+        const t = Value.bytesOf(r.record.get("txid")).?;
+        try o.append(k.a, .{ .txid = t[0..32].*, .vout = @intCast(Value.intOf(r.record.get("vout")).?) });
+    };
+    return o.items;
+}
+
+fn expectVersions(k: *Kernel, f: Fixtures, name: []const u8, want: []const struct { []const u8, u32 }) !void {
+    const got = try versionsOf(k, name);
+    try testing.expectEqual(want.len, got.len);
+    for (want, got) |x, g| {
+        try testing.expectEqualSlices(u8, &txidOf(f, x[0]), &g.txid);
+        try testing.expectEqual(x[1], g.vout);
+    }
+}
 
 /// Play `raws` in order, each expected taken.
 fn playAll(k: *Kernel, raws: []const []const u8) !void {
@@ -468,14 +602,18 @@ test "topic: a transfer of a held name output (output 2) admits nothing and reta
     var k: Kernel = .{ .a = a };
     try playAll(&k, try treeRaws(a, f));
     const transfer = try mk(a, &.{.{ .txid = txidOf(f, "935e2a47"), .vout = 2 }}, &.{"\x51"}, 7);
+    const facts_before = k.under("opns/");
     const x = try play(&k, transfer);
     try testing.expect(x.took);
     try testing.expectEqualSlices(u32, &.{}, x.outputs);
     try testing.expectEqualSlices(u32, &.{}, x.retained);
     try testing.expectEqualSlices(u32, &.{0}, x.removed);
+    // ls_opns is told the name output spent and states nothing; the name still answers its origin.
+    try testing.expectEqual(facts_before, k.under("opns/"));
+    try expectOne(try ask(&k, "name", "s"), txidOf(f, "935e2a47"), 2, null);
 }
 
-test "topic: metadata and documentation through the topic contract" {
+test "metadata and documentation of both programs through the contracts" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -487,4 +625,210 @@ test "topic: metadata and documentation through the topic contract" {
     try testing.expectEqualStrings("0.3.0", Value.str(md.get("version")).?);
     const doc = try topic.handle(&k, opns_topic, "documentation", arg.value());
     try testing.expect(std.mem.indexOf(u8, Value.str(doc.get("documentation")).?, "tm_opns") != null);
+    var sarg = cbor.MapBuilder.init(a);
+    try sarg.put("service", cbor.string(SERVICE));
+    const lmd = try lookup.handle(&k, opns_lookup, "metadata", sarg.value());
+    try testing.expectEqualStrings("OpNS", Value.str(lmd.get("name")).?);
+    try testing.expectEqualStrings("0.3.0", Value.str(lmd.get("version")).?);
+    const ldoc = try lookup.handle(&k, opns_lookup, "documentation", sarg.value());
+    try testing.expect(std.mem.indexOf(u8, Value.str(ldoc.get("documentation")).?, "ls_opns") != null);
+}
+
+// --- the lookup ---
+
+test "the tree from genesis: the connected lineage in order, each taken; per mint opns/mine/<node> (restated, vout 0), opns/mine/<child> (vout 1), opns/name/<child> (vout 2); the root opns/mine's four versions" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try Fixtures.load(a);
+    var k: Kernel = .{ .a = a };
+    try playAll(&k, try treeRaws(a, f));
+    // The genesis states the root; each of the six mints states three facts.
+    try testing.expectEqual(@as(usize, 1 + 6 * 3), k.under("opns/"));
+    try expectVersions(&k, f, "opns/mine", &.{ .{ "58b7558e", 0 }, .{ "935e2a47", 0 }, .{ "2b00ff12", 0 }, .{ "2320c9d7", 0 } });
+    try expectVersions(&k, f, "opns/mine/s", &.{ .{ "935e2a47", 1 }, .{ "29ad92e0", 0 }, .{ "613a8a5d", 0 } });
+    try expectVersions(&k, f, "opns/mine/sh", &.{ .{ "29ad92e0", 1 }, .{ "2b17a6c5", 0 } });
+    try expectVersions(&k, f, "opns/mine/shr", &.{.{ "2b17a6c5", 1 }});
+    try expectVersions(&k, f, "opns/mine/j", &.{.{ "2b00ff12", 1 }});
+    try expectVersions(&k, f, "opns/mine/a", &.{.{ "2320c9d7", 1 }});
+    try expectVersions(&k, f, "opns/mine/sc", &.{.{ "613a8a5d", 1 }});
+    for ([_][2][]const u8{ .{ "s", "935e2a47" }, .{ "j", "2b00ff12" }, .{ "sh", "29ad92e0" }, .{ "shr", "2b17a6c5" }, .{ "a", "2320c9d7" }, .{ "sc", "613a8a5d" } }) |x| {
+        try expectVersions(&k, f, try std.fmt.allocPrint(a, "opns/name/{s}", .{x[0]}), &.{.{ x[1], 2 }});
+    }
+    // The content is {txid: 32 bytes, internal order, vout}.
+    const r = k.latest("opns/name/shr").?;
+    try testing.expectEqual(@as(usize, 2), r.record.map.len);
+    try testing.expectEqualSlices(u8, &txidOf(f, "2b17a6c5"), Value.bytesOf(r.record.get("txid")).?);
+}
+
+test "read name: each minted name answers its output 2 with no context; an unminted name, an empty name, a name outside [-0-9a-z] answer an empty list" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try Fixtures.load(a);
+    var k: Kernel = .{ .a = a };
+    try playAll(&k, try treeRaws(a, f));
+    for ([_][2][]const u8{ .{ "s", "935e2a47" }, .{ "j", "2b00ff12" }, .{ "sh", "29ad92e0" }, .{ "shr", "2b17a6c5" }, .{ "a", "2320c9d7" }, .{ "sc", "613a8a5d" } }) |x| {
+        try expectOne(try ask(&k, "name", x[0]), txidOf(f, x[1]), 2, null);
+    }
+    for ([_][]const u8{ "b", "shrx", "", "S", "s/h", "s h" }) |n| try expectNone(try ask(&k, "name", n));
+}
+
+test "read mine: a minted name answers its own output 2; an unminted name the longest prefix's mine, context the prefix; down to the root (context empty); before the genesis: an empty list" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try Fixtures.load(a);
+    var k: Kernel = .{ .a = a };
+    try expectNone(try ask(&k, "mine", "b"));
+    try playAll(&k, try treeRaws(a, f));
+    try expectOne(try ask(&k, "mine", "s"), txidOf(f, "935e2a47"), 2, null);
+    try expectOne(try ask(&k, "mine", "shr"), txidOf(f, "2b17a6c5"), 2, null);
+    try expectOne(try ask(&k, "mine", "shrx"), txidOf(f, "2b17a6c5"), 1, "shr");
+    try expectOne(try ask(&k, "mine", "shx"), txidOf(f, "2b17a6c5"), 0, "sh");
+    try expectOne(try ask(&k, "mine", "sx"), txidOf(f, "613a8a5d"), 0, "s");
+    try expectOne(try ask(&k, "mine", "scxyz"), txidOf(f, "613a8a5d"), 1, "sc");
+    try expectOne(try ask(&k, "mine", "b"), txidOf(f, "2320c9d7"), 0, "");
+    try expectOne(try ask(&k, "mine", "bitcoin"), txidOf(f, "2320c9d7"), 0, "");
+    for ([_][]const u8{ "", "S", "s/x" }) |n| try expectNone(try ask(&k, "mine", n));
+}
+
+test "rollback: the reads skip a version whose admit fact is zeros and walk back; a rolled-back root mint walks opns/mine back" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try Fixtures.load(a);
+    var k: Kernel = .{ .a = a };
+    try playAll(&k, try treeRaws(a, f));
+    const facts_before = k.under("opns/");
+    try rollback(&k, f.get("2b17a6c5"));
+    try testing.expectEqual(facts_before, k.under("opns/")); // a rollback states nothing under opns/
+    try expectNone(try ask(&k, "name", "shr"));
+    try expectOne(try ask(&k, "mine", "shr"), txidOf(f, "29ad92e0"), 1, "sh");
+    try expectOne(try ask(&k, "mine", "shrx"), txidOf(f, "29ad92e0"), 1, "sh");
+    try expectOne(try ask(&k, "name", "sh"), txidOf(f, "29ad92e0"), 2, null);
+    try rollback(&k, f.get("2320c9d7"));
+    try expectNone(try ask(&k, "name", "a"));
+    try expectOne(try ask(&k, "mine", "b"), txidOf(f, "2b00ff12"), 0, "");
+    try expectOne(try ask(&k, "mine", "a"), txidOf(f, "2b00ff12"), 0, "");
+}
+
+test "re-mint after a rollback: another mint of the same name from the same mine answers" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try Fixtures.load(a);
+    var k: Kernel = .{ .a = a };
+    try playAll(&k, try treeRaws(a, f));
+    try rollback(&k, f.get("2b17a6c5"));
+    // R: 2b17a6c5's inputs (29ad92e0:1, its funding) and outputs, another lock time: another txid.
+    const r = try relocked(a, f.get("2b17a6c5"), 1);
+    const rid = w.beef.txidOf(r);
+    const x = try play(&k, r);
+    try testing.expect(x.took);
+    try testing.expectEqualSlices(u32, &.{ 0, 1, 2 }, x.outputs);
+    try expectOne(try ask(&k, "name", "shr"), rid, 2, null);
+    try expectOne(try ask(&k, "mine", "shrx"), rid, 1, "shr");
+    try expectOne(try ask(&k, "mine", "shx"), rid, 0, "sh");
+    try testing.expectEqual(@as(usize, 2), k.versions("opns/name/shr"));
+}
+
+test "restore: the rolled-back mint told as admitted again: the reads answer it again (a repeat version)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try Fixtures.load(a);
+    var k: Kernel = .{ .a = a };
+    try playAll(&k, try treeRaws(a, f));
+    try rollback(&k, f.get("2b17a6c5"));
+    try expectNone(try ask(&k, "name", "shr"));
+    try restore(&k, f.get("2b17a6c5"));
+    try expectOne(try ask(&k, "name", "shr"), txidOf(f, "2b17a6c5"), 2, null);
+    try expectOne(try ask(&k, "mine", "shx"), txidOf(f, "2b17a6c5"), 0, "sh");
+    try testing.expectEqual(@as(usize, 2), k.versions("opns/name/shr"));
+    try testing.expectEqual(@as(usize, 3), k.versions("opns/mine/sh"));
+}
+
+test "the lookup writes nothing on outputSpent or transactionRolledBack, and nothing for another topic's events" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try Fixtures.load(a);
+    var k: Kernel = .{ .a = a };
+    try playAll(&k, &.{f.get("58b7558e")});
+    // 935e2a47 admitted: its outputSpent (the genesis output) states nothing; the three outputs do.
+    try playAll(&k, &.{f.get("935e2a47")});
+    try testing.expectEqual(@as(usize, 1 + 3), k.under("opns/"));
+    try rollback(&k, f.get("935e2a47"));
+    try testing.expectEqual(@as(usize, 4), k.under("opns/"));
+    // The same admissions told for another topic: nothing.
+    const raw = f.get("29ad92e0");
+    for ([_]u32{ 0, 1, 2 }) |v| {
+        var m = cbor.MapBuilder.init(a);
+        try m.put("service", cbor.string(SERVICE));
+        try m.put("topic", cbor.string("tm_other"));
+        try m.put("txid", try hexValue(a, w.beef.txidOf(raw)));
+        try m.put("outputIndex", cbor.int(v));
+        try m.put("beef", try beefObject(a, raw));
+        _ = try lookup.handle(&k, opns_lookup, "outputAdmittedByTopic", m.value());
+    }
+    try testing.expectEqual(@as(usize, 4), k.under("opns/"));
+}
+
+test "a mint-shaped admission whose output 0 does not decode (the id flipped): nothing stated, no failure" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try Fixtures.load(a);
+    var k: Kernel = .{ .a = a };
+    try playAll(&k, &.{f.get("58b7558e")});
+    const raw = try a.dupe(u8, f.get("935e2a47"));
+    // Output 0's script, found once in the raw transaction; one byte of its id flipped (as the
+    // decoder test does): the prefix and a state still, not this tree's node.
+    const s0 = out(try f.tx(a, "935e2a47"), 0);
+    const at = std.mem.indexOf(u8, raw, s0).?;
+    try testing.expectEqual(at, std.mem.lastIndexOf(u8, raw, s0).?);
+    raw[at + contract.prefix.len + 3] ^= 0x01; // OP_RETURN OP_FALSE 0x24 <id…>
+    try testing.expect(contract.mint((try Tx.parse(a, raw)).outputs) == null);
+    const x = try play(&k, raw); // it spends the held genesis output: taken, told
+    try testing.expect(x.took);
+    try testing.expectEqual(@as(usize, 1), k.under("opns/"));
+}
+
+test "query: not a map, an unknown type, a name not a string: BadQuery" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var k: Kernel = .{ .a = a };
+    var bad_type = cbor.MapBuilder.init(a);
+    try bad_type.put("type", cbor.string("origin"));
+    try bad_type.put("name", cbor.string("s"));
+    var bad_name = cbor.MapBuilder.init(a);
+    try bad_name.put("type", cbor.string("name"));
+    try bad_name.put("name", cbor.int(1));
+    var no_type = cbor.MapBuilder.init(a);
+    try no_type.put("name", cbor.string("s"));
+    for ([_]Value{ cbor.string("s"), bad_type.value(), bad_name.value(), no_type.value() }) |q| {
+        var arg = cbor.MapBuilder.init(a);
+        try arg.put("service", cbor.string(SERVICE));
+        try arg.put("query", q);
+        try testing.expectError(error.BadQuery, lookup.handle(&k, opns_lookup, "lookup", arg.value()));
+    }
+}
+
+test "manifest: the app opns, its programs topic and lookup at bin/*.wasm, no routes, no types, no services" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const j = try std.json.parseFromSliceLeaky(std.json.Value, a, @embedFile("etc/app.json"), .{});
+    try testing.expectEqualStrings("app", j.object.get("kind").?.string);
+    try testing.expectEqualStrings("opns", j.object.get("name").?.string);
+    try testing.expectEqualStrings("0.3.0", j.object.get("version").?.string);
+    const ps = j.object.get("programs").?.object;
+    try testing.expectEqual(@as(usize, 2), ps.count());
+    try testing.expectEqualStrings("bin/topic.wasm", ps.get("topic").?.string);
+    try testing.expectEqualStrings("bin/lookup.wasm", ps.get("lookup").?.string);
+    try testing.expectEqual(@as(usize, 0), j.object.get("routes").?.array.items.len);
+    try testing.expect(j.object.get("types") == null);
+    try testing.expect(j.object.get("services") == null);
 }
