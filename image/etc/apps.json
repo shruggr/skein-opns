@@ -1,1 +1,3 @@
-{"install": ["../zig-out/dist/opns"]}
+{
+  "install": ["apps/chain", "apps/overlay", "apps/opns"]
+}

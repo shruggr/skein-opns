@@ -1,88 +1,129 @@
-# Standing up the OpNS host
+# Standing an OpNS host up
 
-`skein-opns` (`server/cmd/skein-opns`) is the OpNS host as one program: the skein host (skein `next`'s
-`gohost`) running the install's chain node and the `opns` instance (this repository's app), with two
-services beside it:
+The OpNS host is one binary, `skein-opns` (`../server`), and one image, `opns`, assembled from this
+repository's template `../image/etc`:
 
-- the **header follower**: reads raw block headers from a chaintracks service (go-chaintracks' client)
-  and hands them to the host's header holder; the kernel checks every header itself (its work and its
-  link back to the network's genesis) and keeps the heavier branch. The source is trusted for nothing.
-- the **importer**: reads the OpNS tree from an existing Go overlay (a 1sat stack: go-overlay-services'
-  sync list for `tm_opns`, and `/beef/<txid>` for each transaction) and submits each transaction to
-  the instance's own `/opns/submit`, parents first. The chain node checks every merkle path against
-  this host's headers and the app's topic judges every mint. Every `-import-every` it takes what the
-  Go overlay admitted since (its place is kept in `<home>/import.opns`).
+- `routes.json`: skein's default kernel rows (`images/default/etc/routes.json`): root's kernel operations
+  (door `kernel.brc104`), the claim row, and the session handshake row (`POST /.well-known/auth`, role
+  `anyone`, `kernel.session`).
+- `apps.json`: three installs, folders INSIDE the image: `apps/chain` (the chain app, skein-chain),
+  `apps/overlay` (the overlay app, skein-overlay) and `apps/opns` (this repository's app). The chain app
+  comes first: the overlay's submit row names its check `chain.beef`. No routes of the image's own.
+- No `etc/config.json`: the image grants nothing, and no `root`.
 
-## The home
+The values below are mainnet's on the operator's server. `P` is the listen port (`8082` below), `I` the
+image folder, `H` the home.
 
-One home per network, named for the project: `~/.skein-opns/<network>` (`~/.skein-opns/main`,
-`~/.skein-opns/test`). Give it with `-home`. The first start writes the network into
-`<home>/network`; every later start reads it and refuses another `-network`. The home also holds
-`master.key` (the host's own key), `store/` and `host.sock` (the admin socket, mode 0600: an admin on
-the box administers the host; nobody off the box does).
+## 1. Build (on a build machine)
 
-## Root of the instances: the host's own key
+The repositories take each other by local paths: skein's `next` at `../wt-skein-next`, skein-sdk's at
+`../wt-skein-sdk-next`, skein-overlay's at `../wt-skein-overlay-next`, skein-chain's at
+`../wt-skein-chain-next`, all beside this repository.
 
-A host that can be reached from off the box never keeps the open claim row (the first signed
-`/kernel/claim` would take root of the instance and could change its rows). Both images grant `root`
-to the host's own key in their `etc/config.json`; the kernel then drops the claim row when it makes
-the instance. `skein-opns run` refuses an image that grants root to no key.
-
-`skein-opns root-key -home H` prints that key (the public key of `H/master.key`, compressed, hex). It
-makes `H` and its `master.key` when they do not exist yet, so it is the first command on a new home.
-
-## The two images
-
-- **The node image** comes from skein-chain: its `image/` (the default rows) and the clean install
-  folder `zig build dist` writes (`zig-out/dist/chain`: `etc/app.json`, `bin/chain.wasm`).
-- **The OpNS image** comes from this repository: `image/` (the default rows) and `zig build dist`'s
-  `zig-out/dist/opns` (`etc/app.json`, `bin/*.wasm`).
-
-Each is assembled as a folder of real files (the host hashes every file of an install entry and refuses
-a symbolic link), the app copied in, `etc/apps.json` naming the copy, `etc/config.json` granting root.
-
-## Standing the host up, from nothing
-
-The values below are mainnet's. `H` is the home, `P` the listen
-port, `CT` the chaintracks service (the URL under which `/v2/...` is served: an Arcade's chaintracks,
-e.g. `http://127.0.0.1:3014/chaintracks`), `S` the 1sat stack's base (under which `/opns/overlay/...`
-and `/beef/<txid>` are served, e.g. `http://127.0.0.1:<port>/1sat`). The module takes skein's `gohost`
-by a local path: skein's `next` at `../wt-skein-next`, beside this repository.
-
-1. Build the apps: in skein-chain `zig build dist`; here `zig build dist`.
-2. Build the binary: `cd server && CGO_ENABLED=0 go build -o skein-opns ./cmd/skein-opns`.
-3. The host's own key: `K=$(skein-opns root-key -home H)`.
-4. Assemble the images:
+1. The three apps, each its repository's install folder (`zig-out/dist/<app>`):
    ```sh
-   NI=~/opns-images/node OI=~/opns-images/opns          # any two new folders
-   mkdir -p "$NI/apps" "$OI/apps"
-   cp -r <skein-chain>/image/etc "$NI/" && cp -r <skein-chain>/zig-out/dist/chain "$NI/apps/chain"
-   cp -r image/etc "$OI/" && cp -r zig-out/dist/opns "$OI/apps/opns"
-   echo '{"install": ["apps/chain"]}' > "$NI/etc/apps.json"
-   echo '{"install": ["apps/opns"]}' > "$OI/etc/apps.json"
-   for d in "$NI" "$OI"; do jq -n --arg k "$K" '{grants: {root: [$k]}}' > "$d/etc/config.json"; done
+   (cd <skein-chain>   && zig build dist)    # zig-out/dist/chain
+   (cd <skein-overlay> && zig build dist)    # zig-out/dist/overlay
+   zig build dist                            # here: zig-out/dist/opns
    ```
-5. Start it, once with everything:
+2. The binary, static:
    ```sh
-   skein-opns run -home H -network main -listen 127.0.0.1:P \
-     -node-image "$NI" -image "$OI" -headers CT -import S
+   cd server && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o skein-opns ./cmd/skein-opns
+   ./skein-opns version
    ```
-   On this new home it makes the node and the `opns` instance, follows `CT` from height 0 (every header
-   up to the tip: minutes; see agent-env `plans/opns-overlay/build-real-chain-1.md` for the measured
-   rate), then imports the tree from `S`, parents first, and keeps taking what `S` admits. Later starts
-   need no `-node-image`, `-image` or `-network` (the home has them); `-headers` and `-import` are
-   given on every start that should follow and import.
-6. Check: `curl http://127.0.0.1:P/@opns/opns/origin/<name>` and `…/opns/mine/<name>`; by host name,
-   `curl -H 'Host: opns.<domain>' http://127.0.0.1:P/opns/origin/<name>`.
-7. In front: TLS for `opns.<domain>` to `127.0.0.1:P`, the `Host` header kept. Run the binary under a
-   supervisor with the flags of step 5; it stops cleanly on SIGTERM.
+3. The image `I`:
+   ```sh
+   cp -r image I
+   mkdir -p I/apps
+   cp -r <skein-chain>/zig-out/dist/chain     I/apps/chain
+   cp -r <skein-overlay>/zig-out/dist/overlay I/apps/overlay
+   cp -r zig-out/dist/opns                    I/apps/opns
+   ```
+   No file of the three app repositories is edited. The copies are real files (the host refuses symbolic
+   links inside an image). Nothing key-derived is written.
 
-## What this host does not do yet
+## 2. On the server
 
-It broadcasts nothing (a transaction the node records unproven is logged, not sent) and takes no
-merkle proof from Arcade: an OpNS mint still unmined when it is imported stays unproven at the node
-until that step is built (agent-env `plans/opns-overlay/plan-real-chain.md`, step 2). It issues no
-handle certificates and maps no handles to names.
+4. Copy the binary and `I` next to each other: `~/skein-opns/skein-opns`, `~/skein-opns/image`.
+5. The home needs nothing before the first start. The first start makes `H` (`store/`, and `master.key`,
+   mode 0600: every instance's key is derived from it; back it up as a wallet, never copy it anywhere
+   else), the chain on network `main`, and two instances, `host` and `chain`, both unclaimed. Start it
+   (by hand the first time, or with the unit in section 3):
+   ```sh
+   ~/skein-opns/skein-opns run -home ~/.skein-opns/mainnet -network main -listen 127.0.0.1:8082 \
+     -headers http://127.0.0.1:3011 -arc https://arcade.1sat.app -arc-events https://arcade.1sat.app \
+     -image opns=$HOME/skein-opns/image
+   ```
+   - `-headers`: a chaintracks service, the URL under which its `/v2/...` paths are served. The follower
+     fills the chain's headers from block 0, then follows the tip; it logs `headers: filled … tip=<height>`.
+   - `-arc` and `-arc-events`: the Arcade every transaction the chain holds unproven is sent to, and its
+     status stream; they go together. The callback token is derived from `master.key` (`-arc-token`
+     names one instead).
+   - No `-p2p-*` flag: no libp2p.
+6. Claim both instances with the operator's wallet, on the box, before anything in front points at the
+   host (the first claimant of each is its root). With 1sat-sdk's CLI wallet (the claim's body is
+   dag-cbor `{}`, hex `a0`):
+   ```sh
+   1sat authfetch POST http://host.localhost:8082/kernel/claim  --body-hex a0
+   1sat authfetch POST http://chain.localhost:8082/kernel/claim --body-hex a0
+   ```
+   Each answer is 200, dag-cbor `{done: {root: <the wallet's key>}}` (printed as hex). Any later claim is
+   refused. The chain instance turns the broadcaster's rejection of a transaction into one signed
+   statement every following instance takes; its root may grant who hands it rejections.
+7. Make the instance, with the same wallet:
+   ```sh
+   1sat authfetch POST http://host.localhost:8082/host/create --body '{"handle":"opns","image":"opns"}'
+   ```
+   The answer is 200 `{"handle":"opns","state":"running"}`: the wallet's key is root of `opns`. A client
+   names an instance by its host name (`<handle>.localhost`): the wallet's client shakes hands at the
+   URL's origin.
+8. Register the topic manager and the lookup service with the overlay, with the same wallet. The bodies
+   are dag-cbor `{topic: "tm_opns", program: "opns.topic"}` and `{service: "ls_opns", program:
+   "opns.lookup"}`:
+   ```sh
+   1sat authfetch POST http://opns.localhost:8082/overlay/register \
+     --body-hex a265746f70696367746d5f6f706e736770726f6772616d6a6f706e732e746f706963
+   1sat authfetch POST http://opns.localhost:8082/overlay/registerLookup \
+     --body-hex a26770726f6772616d6b6f706e732e6c6f6f6b75706773657276696365676c735f6f706e73
+   ```
+   Each answer is 200, dag-cbor `{fn, result: {…, active: true}}`. A registration is a fact of the
+   instance: it is made once, and a restart keeps it.
+9. Check it:
+   ```sh
+   curl -s http://127.0.0.1:8082/@opns/overlay/listTopicManagers
+   curl -s -X POST -H 'content-type: application/json' http://127.0.0.1:8082/@opns/overlay/lookup \
+     -d '{"service":"ls_opns","query":{"type":"mine","name":"b"}}'
+   ```
+   The first lists `tm_opns`. The second answers `{"type":"output-list","outputs":[]}` until the tree is
+   populated: the instance holds nothing until the genesis and the mints are submitted to
+   `POST /overlay/submit` (header `x-topics: tm_opns`, body a BEEF).
+10. The front is the operator's: TLS for the public host name to `127.0.0.1:8082`, the `Host` header kept.
+    A host name whose first label is `opns` reaches the instance; another name needs
+    `-host-name <name>=opns` on the run. A path `/@<handle>/…` names any instance whatever the host name.
 
-`server/cmd/skein-opns` `TestBinaryOpNS` assembles its images the same way and proves the whole command
-against the built binary.
+## 3. A systemd user unit
+
+`~/.config/systemd/user/skein-opns.service`:
+
+```ini
+[Unit]
+Description=skein-opns: the OpNS overlay host (mainnet)
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/skein-opns/skein-opns run -home %h/.skein-opns/mainnet -network main -listen 127.0.0.1:8082 -headers http://127.0.0.1:3011 -arc https://arcade.1sat.app -arc-events https://arcade.1sat.app -image opns=%h/skein-opns/image
+Restart=on-failure
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target
+```
+
+`systemctl --user daemon-reload && systemctl --user enable --now skein-opns`. `-network main` names a new
+home's network; on a home with a chain it must be that chain's (it is). The binary stops cleanly on
+SIGTERM (a second signal exits at once).
+
+`server/cmd/skein-opns` `TestBinaryOpNS` stands a host up the same way (the image assembled as in step 3,
+both claims, the create, the two registration bodies above) against a stand-in chaintracks service and a
+stand-in Arcade, and proves the genesis and the first mint admitted, the mint broadcast and both reads.

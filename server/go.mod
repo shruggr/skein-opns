@@ -4,7 +4,10 @@ go 1.27.0
 
 toolchain go1.27.2
 
-require github.com/shruggr/skein/gohost v0.0.0
+require (
+	github.com/bsv-blockchain/go-sdk v1.7.10
+	github.com/shruggr/skein/gohost v0.0.0
+)
 
 require (
 	filippo.io/bigmod v0.1.1-0.20260103110540-f8a47775ebe5 // indirect
@@ -16,7 +19,6 @@ require (
 	github.com/benbjohnson/clock v1.3.5 // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/bsv-blockchain/go-chaintracks v1.4.2 // indirect
-	github.com/bsv-blockchain/go-sdk v1.7.10 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/cockroachdb/crlib v0.0.0-20241112164430-1264a2edc35b // indirect
 	github.com/cockroachdb/errors v1.11.3 // indirect
