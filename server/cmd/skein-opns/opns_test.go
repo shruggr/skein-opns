@@ -221,6 +221,13 @@ func TestBinaryOpNS(t *testing.T) {
 		t.Fatalf("the proven genesis was broadcast %d times", n)
 	}
 
+	// A lookup's BEEF is built from what the instance holds: the parents' proofs come after the
+	// submit, by the chain's proof messages.
+	for end := time.Now().Add(30 * time.Second); !lookupAnswers(t, addr); time.Sleep(50 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("the lookup did not answer within 30 s\n%s", p.logs())
+		}
+	}
 	reads(t, addr)
 	p.stop(t)
 	p = start(t, bin, runArgs...) // the home's chain names the network
@@ -270,6 +277,15 @@ func reads(t *testing.T, addr string) {
 			t.Fatalf("lookup %s: %d %s", q.query, st, body)
 		}
 	}
+}
+
+// lookupAnswers: the name s's lookup answers 200 (its BEEF can be built).
+func lookupAnswers(t *testing.T, addr string) bool {
+	t.Helper()
+	req, _ := http.NewRequest("POST", "http://"+addr+"/@"+instance+"/overlay/lookup", strings.NewReader(`{"service":"ls_opns","query":{"type":"name","name":"s"}}`))
+	req.Header.Set("content-type", "application/json")
+	st, _ := do(t, req)
+	return st == 200
 }
 
 func do(t *testing.T, req *http.Request) (int, string) {
