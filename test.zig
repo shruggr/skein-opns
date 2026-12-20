@@ -1683,7 +1683,7 @@ test "bind: no bind for a malformed profile: not dag-cbor, not a map, no domain,
     try testing.expect((try bind.read(a, try makeBind(a, .{ .fields = &.{ "identity", id, "profile", good, "profile", good } }), coin)) == null);
 }
 
-test "bind: an inscription after the drops reads as NO bind with bsvz as pinned (its PushDrop decoder refuses bytes after the drops; ts-sdk and go-sdk stop at the first drop): flips to a bind when the pin takes that fix" {
+test "bind: an inscription after the drops is read and checked like a plain bind (bsvz's PushDrop decoder stops at the first drop, as ts-sdk and go-sdk); a bad signature under it is still no bind" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1699,5 +1699,11 @@ test "bind: an inscription after the drops reads as NO bind with bsvz as pinned 
     try push(a, &env, "hi");
     try env.append(a, 0x68);
     const inscribed = try std.mem.concat(a, u8, &.{ plain, env.items });
-    try testing.expect((try bind.read(a, inscribed, coin)) == null);
+    const b = (try bind.read(a, inscribed, coin)).?;
+    try testing.expectEqualSlices(u8, &try identityOf(7), &b.identity);
+    try testing.expectEqualStrings("example.com", b.profile.?.domain);
+    // Checked all the same: a bad signature, or read for another coin, is no bind.
+    const bad = try makeBind(a, .{ .fields = try stdFields(a, prof), .sign_other = true });
+    try testing.expect((try bind.read(a, try std.mem.concat(a, u8, &.{ bad, env.items }), coin)) == null);
+    try testing.expect((try bind.read(a, inscribed, .{ .txid = coin.txid, .vout = 0 })) == null);
 }

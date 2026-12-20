@@ -29,9 +29,9 @@
 //!
 //! Anything that fails is "no bind" (null). The spec sets no other rule and none is added.
 //!
-//! As pinned, bsvz's `decodeLockBefore` refuses a script with anything after the drops, where ts-sdk
-//! `PushDrop.decode` and go-sdk `pushdrop.Decode` stop at the first drop: a bind carrying the optional
-//! inscription reads as no bind until the pin moves (test "bind: an inscription after the drops …").
+//! bsvz's `decodeLockBefore` stops at the first drop and looks at nothing after it, as ts-sdk
+//! `PushDrop.decode` and go-sdk `pushdrop.Decode` do (opldotdev/bsvz#9): a bind carrying the optional
+//! inscription is read and checked like any other (test "bind: an inscription after the drops …").
 const std = @import("std");
 const chain = @import("chain");
 const cbor = @import("cbor");
