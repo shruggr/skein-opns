@@ -1,7 +1,7 @@
 # skein-opns
 
 OpNS on skein next: the app `opns` (0.4.0), a topic manager and a lookup service that skein-overlay's
-overlay app runs, for the one mainnet OpNS tree (genesis
+overlay app runs, and the page that reads them, for the one mainnet OpNS tree (genesis
 `58b7558ea379f24266c7e2f5fe321992ad9a724fd7a87423ba412677179ccb25_0`): the mint tree, and every name
 it mints followed from its mint forward.
 
@@ -55,6 +55,12 @@ programs with the overlay as `<app>.<program>`:
     most rows (none given: all).
 
   The overlay adds each output's BEEF.
+- **`page`** (`src/page.zig`). The 1sat.name page: a read serving the files of the app's install under
+  `www` with skein-sdk's `files.serve` (index, ETag, 301 for a directory without its `/`, 404; no
+  fallback). The app's row is `{kind: read, path: /opns, prefix: true, role: anyone, handler:
+  opns.page.get, root: www}`; the image puts the page at the instance's root with the same row at `/`.
+  The page is 1sat-name's `frontend` built (`bun run build`: relative base, hash routes), copied into
+  `www` of the install (`deploy/README.md` step 3); the overlay's exact rows win over the root row.
 - `src/bind.zig`: the published profile (PushDrop bind) reader and its check, for the registration
   piece; the lookup does not run it.
 - `src/contract.zig`: the tree's constants (genesis, difficulty, contract prefix) and the decoder.
@@ -65,7 +71,7 @@ programs with the overlay as `<app>.<program>`:
 
 `server/` is the OpNS host, the binary `skein-opns`: skein's host with the stock `skein run` flags and
 nothing of its own (`server/README.md`). `image/` is the template of its one image, `opns`: skein's default
-rows, installing `apps/chain`, `apps/overlay` and `apps/opns`. `deploy/README.md` assembles the image,
+rows, installing `apps/chain`, `apps/overlay` and `apps/opns`, and one row of its own, the page at `/`. `deploy/README.md` assembles the image,
 starts the binary, and makes and registers the instance. The public front (TLS, the host name) is the
 operator's.
 
@@ -74,7 +80,7 @@ operator's.
 Zig 0.16.0 (`mise.toml`).
 
 ```
-zig build bin    # bin/{topic,lookup}.wasm (committed; reproducible)
+zig build bin    # bin/{topic,lookup,page}.wasm (committed; reproducible)
 zig build test   # the native tests over the fixtures
 zig build dist   # zig-out/dist/opns/: etc/app.json and bin/*.wasm, the install folder
 ```

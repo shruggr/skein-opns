@@ -13,7 +13,8 @@ package main
 // this repository's fixtures, each proven by a regtest block whose header only the binary's follower
 // hands the host; the genesis admitted (output 0); the first mint (935e2a47) submitted unproven, its
 // covenant run by the chain's check against its two proven parents, admitted (outputs 0, 1, 2, the mine
-// retained) and broadcast; both reads answered through /overlay/lookup. A stop and a start on the same
+// retained) and broadcast; both reads answered through /overlay/lookup; the page (a stand-in www)
+// served at the instance's root. A stop and a start on the same
 // home (no -network), the reads again. After the stop, the home is opened here: the facts counted.
 //
 // Variables (unset: SKIPPED naming it; set but unusable: FAILED):
@@ -106,7 +107,8 @@ func fixtureTx(t *testing.T, txid string) *transaction.Transaction {
 
 // assembleImage: the image folder img as deploy/README.md tells an operator to assemble it: a copy of
 // the template image/ (etc/routes.json, etc/apps.json), the chain app's etc/ and bin/ as apps/chain, the
-// overlay app as apps/overlay, this repository's zig-out/dist/opns as apps/opns; real files only (the
+// overlay app as apps/overlay, this repository's zig-out/dist/opns as apps/opns, and the page in
+// apps/opns/www (here a stand-in, standInPage, for 1sat-name's built frontend); real files only (the
 // boot refuses symbolic links).
 func assembleImage(t *testing.T, img, chain, overlay, opns string) {
 	t.Helper()
@@ -124,13 +126,28 @@ func assembleImage(t *testing.T, img, chain, overlay, opns string) {
 	if err := os.CopyFS(filepath.Join(img, "apps", "opns"), os.DirFS(opns)); err != nil {
 		t.Fatal(err)
 	}
+	for name, body := range standInPage {
+		f := filepath.Join(img, "apps", "opns", "www", filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(f), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(f, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// standInPage: the stand-in for the built page in apps/opns/www (path under www → bytes).
+var standInPage = map[string]string{
+	"index.html":  `<!doctype html><title>1sat.name</title><script type="module" src="./assets/a.js"></script>`,
+	"assets/a.js": `console.log("1sat.name")`,
 }
 
 // opnsDist: this repository's zig-out/dist/opns — or FAIL naming the command.
 func opnsDist(t *testing.T) string {
 	t.Helper()
 	dist := filepath.Join(repoRoot(t), "zig-out", "dist", "opns")
-	for _, f := range []string{"etc/app.json", "bin/topic.wasm", "bin/lookup.wasm"} {
+	for _, f := range []string{"etc/app.json", "bin/topic.wasm", "bin/lookup.wasm", "bin/page.wasm"} {
 		if _, err := os.Stat(filepath.Join(dist, f)); err != nil {
 			t.Fatalf("no %s in %s: run `zig build dist` there: %v", f, dist, err)
 		}
@@ -256,11 +273,30 @@ func submit(t *testing.T, addr string, beef []byte) (int, string) {
 	return do(t, req)
 }
 
-// reads: the topic listed; both reads through /overlay/lookup (BRC-24): the name s at the mint's
-// output 2; an unminted name's mine (sx: the mine s, output 1, context "s"; b: the root, output 0,
-// context empty); the minted name's own output for a mine read.
+// reads: the page at the instance's root (the image's row, opns.page.get over apps/opns/www): the index,
+// an asset, a missing file 404; the topic listed; both reads through /overlay/lookup (BRC-24): the name
+// s at the mint's output 2; an unminted name's mine (sx: the mine s, output 1, context "s"; b: the root,
+// output 0, context empty); the minted name's own output for a mine read.
 func reads(t *testing.T, addr string) {
 	t.Helper()
+	for _, p := range []struct{ path, typ, body string }{
+		{"/", "text/html", standInPage["index.html"]},
+		{"/assets/a.js", "text/javascript", standInPage["assets/a.js"]},
+	} {
+		resp, err := http.Get("http://" + addr + "/@" + instance + p.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != 200 || !strings.HasPrefix(resp.Header.Get("content-type"), p.typ) || string(b) != p.body {
+			t.Fatalf("the page %s: %d %q %s", p.path, resp.StatusCode, resp.Header.Get("content-type"), b)
+		}
+	}
+	missing, _ := http.NewRequest("GET", "http://"+addr+"/@"+instance+"/missing", nil)
+	if st, body := do(t, missing); st != 404 {
+		t.Fatalf("the page /missing: %d %s", st, body)
+	}
 	req, _ := http.NewRequest("GET", "http://"+addr+"/@"+instance+"/overlay/listTopicManagers", nil)
 	if st, body := do(t, req); st != 200 || !strings.Contains(body, "tm_opns") {
 		t.Fatalf("listTopicManagers: %d %s", st, body)

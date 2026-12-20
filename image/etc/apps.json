@@ -1,3 +1,6 @@
 {
-  "install": ["apps/chain", "apps/overlay", "apps/opns"]
+  "install": ["apps/chain", "apps/overlay", "apps/opns"],
+  "routes": [
+    {"kind": "read", "path": "/", "prefix": true, "role": "anyone", "handler": "opns.page.get", "root": "www"}
+  ]
 }

@@ -8,7 +8,9 @@ repository's template `../image/etc`:
   `anyone`, `kernel.session`).
 - `apps.json`: three installs, folders INSIDE the image: `apps/chain` (the chain app, skein-chain),
   `apps/overlay` (the overlay app, skein-overlay) and `apps/opns` (this repository's app). The chain app
-  comes first: the overlay's submit row names its check `chain.beef`. No routes of the image's own.
+  comes first: the overlay's submit row names its check `chain.beef`. One row of the image's own: the
+  page at the instance's root, `{kind: read, path: /, prefix: true, role: anyone, handler:
+  opns.page.get, root: www}` (the overlay's exact rows win over it).
 - No `etc/config.json`: the image grants nothing, and no `root`.
 
 The values below are mainnet's on the operator's server. `P` is the listen port (`8082` below), `I` the
@@ -26,6 +28,10 @@ The repositories take each other by local paths: skein's `next` at `../wt-skein-
    (cd <skein-overlay> && zig build dist)    # zig-out/dist/overlay
    zig build dist                            # here: zig-out/dist/opns
    ```
+   The page, 1sat-name's `frontend` (Bun), built to its `dist/`:
+   ```sh
+   (cd <1sat-name>/frontend && bun install --frozen-lockfile && bun run build)
+   ```
 2. The binary, static:
    ```sh
    cd server && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o skein-opns ./cmd/skein-opns
@@ -38,6 +44,7 @@ The repositories take each other by local paths: skein's `next` at `../wt-skein-
    cp -r <skein-chain>/zig-out/dist/chain     I/apps/chain
    cp -r <skein-overlay>/zig-out/dist/overlay I/apps/overlay
    cp -r zig-out/dist/opns                    I/apps/opns
+   mkdir -p I/apps/opns/www && cp -r <1sat-name>/frontend/dist/. I/apps/opns/www/
    ```
    No file of the three app repositories is edited. The copies are real files (the host refuses symbolic
    links inside an image). Nothing key-derived is written.
@@ -93,8 +100,9 @@ The repositories take each other by local paths: skein's `next` at `../wt-skein-
    curl -s http://127.0.0.1:8082/@opns/overlay/listTopicManagers
    curl -s -X POST -H 'content-type: application/json' http://127.0.0.1:8082/@opns/overlay/lookup \
      -d '{"service":"ls_opns","query":{"type":"mine","name":"b"}}'
+   curl -s http://127.0.0.1:8082/@opns/
    ```
-   The first lists `tm_opns`. The second answers `{"type":"output-list","outputs":[]}` until the tree is
+   The first lists `tm_opns`. The third answers the page (its `index.html`). The second answers `{"type":"output-list","outputs":[]}` until the tree is
    populated: the instance holds nothing until the genesis and the mints are submitted to
    `POST /overlay/submit` (header `x-topics: tm_opns`, body a BEEF).
 10. The front is the operator's: TLS for the public host name to `127.0.0.1:8082`, the `Host` header kept.
@@ -126,4 +134,5 @@ SIGTERM (a second signal exits at once).
 
 `server/cmd/skein-opns` `TestBinaryOpNS` stands a host up the same way (the image assembled as in step 3,
 both claims, the create, the two registration bodies above) against a stand-in chaintracks service and a
-stand-in Arcade, and proves the genesis and the first mint admitted, the mint broadcast and both reads.
+stand-in Arcade, and proves the genesis and the first mint admitted, the mint broadcast, both reads and
+the page served at the root (a stand-in `www`).

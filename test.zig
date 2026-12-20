@@ -20,6 +20,11 @@ const opns_lookup = @import("src/lookup.zig");
 const ordinal = @import("src/ordinal.zig");
 const ordlock = @import("src/ordlock.zig");
 const bind = @import("src/bind.zig");
+const opns_page = @import("src/page.zig");
+
+test {
+    _ = opns_page; // the page's read: its tests in src/page.zig
+}
 
 const bsvz = w.bsvz;
 const Value = cbor.Value;
@@ -954,7 +959,7 @@ test "query: not a map, an unknown type, a name not a string, a listed query's b
     }
 }
 
-test "manifest: the app opns, its programs topic and lookup at bin/*.wasm, no routes, no types, no services" {
+test "manifest: the app opns, its programs topic, lookup and page at bin/*.wasm, one read row /opns for the page, no types, no services" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -963,10 +968,19 @@ test "manifest: the app opns, its programs topic and lookup at bin/*.wasm, no ro
     try testing.expectEqualStrings("opns", j.object.get("name").?.string);
     try testing.expectEqualStrings("0.4.0", j.object.get("version").?.string);
     const ps = j.object.get("programs").?.object;
-    try testing.expectEqual(@as(usize, 2), ps.count());
+    try testing.expectEqual(@as(usize, 3), ps.count());
     try testing.expectEqualStrings("bin/topic.wasm", ps.get("topic").?.string);
     try testing.expectEqualStrings("bin/lookup.wasm", ps.get("lookup").?.string);
-    try testing.expectEqual(@as(usize, 0), j.object.get("routes").?.array.items.len);
+    try testing.expectEqualStrings("bin/page.wasm", ps.get("page").?.string);
+    const rs = j.object.get("routes").?.array.items;
+    try testing.expectEqual(@as(usize, 1), rs.len);
+    const r = rs[0].object;
+    try testing.expectEqualStrings("read", r.get("kind").?.string);
+    try testing.expectEqualStrings("/opns", r.get("path").?.string);
+    try testing.expect(r.get("prefix").?.bool);
+    try testing.expectEqualStrings("anyone", r.get("role").?.string);
+    try testing.expectEqualStrings("opns.page.get", r.get("handler").?.string);
+    try testing.expectEqualStrings("www", r.get("root").?.string);
     try testing.expect(j.object.get("types") == null);
     try testing.expect(j.object.get("services") == null);
 }
