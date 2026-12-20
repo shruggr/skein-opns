@@ -3,30 +3,54 @@
 //! under `opns` (a callee states under its own name), each `{txid: bytes(32) internal byte order,
 //! vout}`:
 //!
-//!   opns/name/<name>     the name's outpoint (<mint txid>.2), stated when the mint making it is
-//!                        admitted; <name> is output 1's domain (read by position)
-//!   opns/mine/<prefix>   the outpoint of that mine as it stands now, stated again on each mint from it
-//!                        (output 0: the mine restated; output 1: the child mine)
-//!   opns/mine            the root mine (the empty prefix; a fact name has no empty segment): the
-//!                        genesis's output 0, then output 0 of each mint from the root
+//!   opns/name/<name>               the name's ORIGIN: output 2 of the mint that made it, stated once
+//!                                  when that mint is admitted; <name> is output 1's domain (by position)
+//!   opns/origin/<txid hex>.<vout>  for an origin: the outpoint the name is in, one version per landing
+//!                                  (the origin itself the first); the newest counting one is where the
+//!                                  name is now
+//!   opns/output/<txid hex>.<vout>  for an outpoint a name is in (an origin, every landing): its origin;
+//!                                  read when that outpoint is spent, to know whose name moved
+//!   opns/listed/<name>             an outpoint the name landed in whose script is an OrdLock v2 listing
+//!                                  (ordlock.zig); nothing is stated when a listing ends: a listing is
+//!                                  live exactly while its output is unspent in the topic (it is spent
+//!                                  when it is purchased or cancelled)
+//!   opns/mine/<prefix>             the outpoint of that mine as it stands now, stated again on each mint
+//!                                  from it (output 0: the mine restated; output 1: the child mine)
+//!   opns/mine                      the root mine (the empty prefix; a fact name has no empty segment):
+//!                                  the genesis's output 0, then output 0 of each mint from the root
 //!
-//! It states only on `outputAdmittedByTopic` of tm_opns (a restore is told as an admission again and
-//! states the same content again); it writes nothing on a spend or a rollback. Whether a version
-//! counts is read from the overlay's admit fact of the transaction that version names: the latest
-//! `overlay/admit/tm_opns/<txid>` stated and not the zero hash. A read takes the newest version that
-//! counts.
+//! `<txid hex>` is display order. It states only on `outputAdmittedByTopic` of tm_opns (a restore is
+//! told as an admission again and states the same content again); it writes nothing on a spend or a
+//! rollback. What an admitted output is comes from the topic's own record of the transaction (its
+//! live admit fact, stated before the lookups are called) and the one reading tm_opns judges with
+//! (rule.zig): a mint (it retained a coin) makes mines at outputs 0 and 1 and a name at output 2; any
+//! other admitted output is where a spent name coin's satoshi landed (`ordinal.land`), and that coin's
+//! `opns/output` names the origin. A version counts while the overlay's admit fact of the transaction
+//! it names is live (the latest `overlay/admit/tm_opns/<txid>` stated and not the zero hash). A name's
+//! current output is BURNED when it has a live spender in the topic (`overlay/spent/tm_opns/<outpoint>`
+//! names a transaction whose admit is live) and no newer counting outpoint.
 //!
-//! The query (BRC-24, through `/overlay/lookup`): `{type: "name" | "mine", name}`.
-//!   name   the name's output (`<txid>.2`, no context), or none
-//!   mine   the name mined: its output (`<txid>.2`); else the mine of its longest prefix that stands
-//!          (`<txid>.0` or `.1`), its context the prefix's bytes (empty for the root); else none
+//! The queries (BRC-24, through `/overlay/lookup`):
+//!   {type: "name", name}             the name's current output (no context), or none (never mined,
+//!                                    or burned)
+//!   {type: "mine", name}             the name mined: its origin (`<txid>.2`); else the mine of its
+//!                                    longest prefix that stands (`<txid>.0` or `.1`), its context the
+//!                                    prefix's bytes (empty for the root); else none
+//!   {type: "listed", before?, limit?} the live listings (admitted, no live spender in the topic),
+//!                                    newest first (by the version of the listed fact naming the
+//!                                    output), each with context the name; `before`
+//!                                    ({tick, i}) the version of the last row seen, `limit` the most rows
+//!                                    (none given: all)
 //! A name that is empty or has a character outside the covenant's `[-0-9a-z]` is answered as none.
 const std = @import("std");
 const cbor = @import("cbor");
 const sk = @import("sk");
 const c = @import("chain");
 const lookup = @import("lookup");
+const topic = @import("topic");
 const contract = @import("contract.zig");
+const rule = @import("rule.zig");
+const ordlock = @import("ordlock.zig");
 
 const Value = cbor.Value;
 const Allocator = std.mem.Allocator;
@@ -46,15 +70,9 @@ pub const spec: lookup.Spec = .{
     .admitted = admitted,
 };
 
-pub const Outpoint = struct { txid: [32]u8, vout: u32 };
+pub const Outpoint = rule.Outpoint;
 
 // ---------------------------------------------------------------- names
-
-/// The overlay's admit fact of `txid` in tm_opns: `overlay/admit/<topic>/<txid hex, display order>`
-/// (skein-overlay docs/OVERLAY.md, "The facts"). The overlay app states it; this service only reads it.
-pub fn admitName(a: Allocator, txid: [32]u8) ![]const u8 {
-    return std.fmt.allocPrint(a, "overlay/admit/" ++ TOPIC ++ "/{s}", .{&hdr.toHex(txid)});
-}
 
 /// `opns/mine` for the root (""), else `opns/mine/<prefix>`.
 pub fn mineName(a: Allocator, prefix: []const u8) ![]const u8 {
@@ -65,6 +83,29 @@ pub fn mineName(a: Allocator, prefix: []const u8) ![]const u8 {
 /// `opns/name/<name>`.
 pub fn nameName(a: Allocator, name: []const u8) ![]const u8 {
     return std.fmt.allocPrint(a, APP ++ "/name/{s}", .{name});
+}
+
+/// `opns/origin/<origin txid hex>.<vout>`.
+pub fn originName(a: Allocator, origin: Outpoint) ![]const u8 {
+    return std.fmt.allocPrint(a, APP ++ "/origin/{s}.{d}", .{ &hdr.toHex(origin.txid), origin.vout });
+}
+
+/// `opns/output/<txid hex>.<vout>`.
+pub fn outputName(a: Allocator, at: Outpoint) ![]const u8 {
+    return std.fmt.allocPrint(a, APP ++ "/output/{s}.{d}", .{ &hdr.toHex(at.txid), at.vout });
+}
+
+pub const listed_prefix = APP ++ "/listed/";
+
+/// `opns/listed/<name>`.
+pub fn listedName(a: Allocator, name: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(a, listed_prefix ++ "{s}", .{name});
+}
+
+/// The overlay's spent fact of a coin in tm_opns: `overlay/spent/<topic>/<txid hex>.<vout>`
+/// (skein-overlay src/state.zig `spentName`). The overlay app states it; this service only reads it.
+pub fn spentName(a: Allocator, at: Outpoint) ![]const u8 {
+    return std.fmt.allocPrint(a, "overlay/spent/" ++ TOPIC ++ "/{s}.{d}", .{ &hdr.toHex(at.txid), at.vout });
 }
 
 /// Whether `name` is a name the covenant can mint: not empty, all `-`, `0-9`, `a-z`
@@ -80,64 +121,194 @@ pub fn mintable(name: []const u8) bool {
 
 // ---------------------------------------------------------------- the hooks
 
-fn put(a: Allocator, svc: *Service, name: []const u8, txid: [32]u8, vout: u32) !void {
+fn put(a: Allocator, svc: *Service, name: []const u8, o: Outpoint) !void {
     var m = cbor.MapBuilder.init(a);
     try m.put("event", cbor.string(name));
-    try m.put("txid", .{ .bytes = try a.dupe(u8, &txid) });
-    try m.put("vout", cbor.int(vout));
+    try m.put("txid", .{ .bytes = try a.dupe(u8, &o.txid) });
+    try m.put("vout", cbor.int(o.vout));
     try svc.state(m.value());
 }
 
-/// An output tm_opns admitted: output 0 or 1 is a mine (the genesis's output 0 the root), output 2 a
-/// mint's name (output 1's domain). Outputs that do not decode as the tree's (nothing the covenant
-/// makes) state nothing; the call does not fail.
+/// A `{txid, vout}` record, or null (none, or the zero hash). error.BadFacts: another shape.
+fn outpointOf(r: ?Value) !?Outpoint {
+    const x = r orelse return null;
+    if (x == .null) return null;
+    const t = Value.bytesOf(x.get("txid")) orelse return error.BadFacts;
+    if (t.len != 32) return error.BadFacts;
+    const v = std.math.cast(u32, Value.intOf(x.get("vout")) orelse return error.BadFacts) orelse return error.BadFacts;
+    return .{ .txid = t[0..32].*, .vout = v };
+}
+
+fn readTx(p: *anyopaque, a: Allocator, txid: [32]u8) anyerror!?topic.Transaction {
+    const svc: *Service = @ptrCast(@alignCast(p));
+    return topic.followed(svc, a, txid);
+}
+
+fn readAdmit(p: *anyopaque, a: Allocator, t: []const u8, txid: [32]u8) anyerror!?topic.Admit {
+    const svc: *Service = @ptrCast(@alignCast(p));
+    return topic.admitOf(svc, a, t, txid);
+}
+
+/// The admitted transaction as tm_opns judged it: the same transaction, BEEF and reads (the BEEF, then
+/// `chain/tx`; the topic's admit facts), so the count is the topic's.
+fn callFor(a: Allocator, svc: *Service, ev: lookup.Admitted, previous: []const u32) topic.Call {
+    return .{
+        .arena = a,
+        .topic = TOPIC,
+        .txid = ev.txid,
+        .tx = ev.tx,
+        .beef = ev.beef,
+        .previous_coins = previous,
+        .reader = .{ .ctx = svc, .read = readTx },
+        .admits = .{ .ctx = svc, .read = readAdmit },
+    };
+}
+
+/// The name whose origin is `origin`: output 1's domain of the mint that made it (by position, from
+/// the instance's `chain/tx` of the mint), or null.
+fn nameOfOrigin(a: Allocator, svc: *Service, origin: Outpoint) !?[]const u8 {
+    const t = (try topic.followed(svc, a, origin.txid)) orelse return null;
+    const m = contract.mint(t.outputs) orelse return null;
+    return m.child;
+}
+
+/// The name of `origin` is now in output `ev.vout`: the origin's new version, the outpoint's origin,
+/// and the listing when the output's script is an OrdLock v2 listing.
+fn enter(a: Allocator, svc: *Service, ev: lookup.Admitted, origin: Outpoint, name: ?[]const u8) !void {
+    const at: Outpoint = .{ .txid = ev.txid, .vout = ev.vout };
+    try put(a, svc, try originName(a, origin), at);
+    try put(a, svc, try outputName(a, at), origin);
+    const n = name orelse return;
+    if (ev.vout >= ev.tx.outputs.len) return;
+    if ((try ordlock.decode(a, ev.tx.outputs[ev.vout].locking_script.bytes)) != null) try put(a, svc, try listedName(a, n), at);
+}
+
+/// An output tm_opns admitted. The genesis's output 0: the root mine. Of a mint (its admit fact
+/// retains a coin): output 0 or 1 a mine, output 2 a new name (output 1's domain) and its origin.
+/// Any other: where a spent name coin landed (the coin among those the topic removed whose count lands
+/// here); its `opns/output` names the origin. Outputs of a mint that do not decode as the tree's state
+/// nothing; the call does not fail.
 fn admitted(a: Allocator, svc: *Service, ev: lookup.Admitted) anyerror!void {
     if (!eql(u8, ev.topic, TOPIC)) return;
-    switch (ev.vout) {
-        0, 1 => {
-            const domain = contract.nodeAt(ev.txid, ev.tx.outputs, ev.vout) orelse return;
-            try put(a, svc, try mineName(a, domain), ev.txid, ev.vout);
-        },
-        2 => {
-            const m = contract.mint(ev.tx.outputs) orelse return;
-            try put(a, svc, try nameName(a, m.child), ev.txid, 2);
-        },
-        else => {},
+    if (eql(u8, &ev.txid, &contract.genesis_txid)) {
+        const domain = contract.nodeAt(ev.txid, ev.tx.outputs, ev.vout) orelse return;
+        return put(a, svc, try mineName(a, domain), .{ .txid = ev.txid, .vout = ev.vout });
+    }
+    const ad = (try topic.admitOf(svc, a, TOPIC, ev.txid)) orelse return;
+    if (rule.isMint(ad) and ev.vout <= 2) {
+        switch (ev.vout) {
+            0, 1 => {
+                const domain = contract.nodeAt(ev.txid, ev.tx.outputs, ev.vout) orelse return;
+                try put(a, svc, try mineName(a, domain), .{ .txid = ev.txid, .vout = ev.vout });
+            },
+            else => {
+                const m = contract.mint(ev.tx.outputs) orelse return;
+                const origin: Outpoint = .{ .txid = ev.txid, .vout = 2 };
+                try put(a, svc, try nameName(a, m.child), origin);
+                try enter(a, svc, ev, origin, m.child);
+            },
+        }
+        return;
+    }
+    // The name coins are the coins the topic removed (a mint retains only its mines).
+    const call = callFor(a, svc, ev, ad.removed);
+    for (ad.removed) |i| {
+        if (i >= ev.tx.inputs.len) continue;
+        // A count the topic could make: the same BEEF and a superset of `chain/tx`.
+        const to = switch (try rule.land(call, i)) {
+            .to => |k| k,
+            else => continue,
+        };
+        if (to != ev.vout) continue;
+        const p = ev.tx.inputs[i].previous_outpoint;
+        const origin = (try outpointOf(try svc.latest(try outputName(a, .{ .txid = p.txid.bytes, .vout = p.index })))) orelse return;
+        return enter(a, svc, ev, origin, try nameOfOrigin(a, svc, origin));
     }
 }
 
 // ---------------------------------------------------------------- the reads
 
+/// A fact version, `{tick, i}` (the running step's own have no tick: they sort last).
+pub const Version = struct {
+    tick: i64,
+    i: i64,
+
+    fn of(v: ?Value) Version {
+        const x = v orelse return .{ .tick = std.math.maxInt(i64), .i = 0 };
+        const t = Value.intOf(x.get("tick"));
+        const i = Value.intOf(x.get("i")) orelse 0;
+        return .{
+            .tick = if (t) |y| std.math.cast(i64, y) orelse std.math.maxInt(i64) else std.math.maxInt(i64),
+            .i = std.math.cast(i64, i) orelse 0,
+        };
+    }
+
+    pub fn lessThan(x: Version, y: Version) bool {
+        if (x.tick != y.tick) return x.tick < y.tick;
+        return x.i < y.i;
+    }
+};
+
 /// Whether the transaction a version names counts: its latest admit fact in tm_opns is stated and
-/// is not the zero hash (skein-overlay src/state.zig `isZero`).
+/// is not the zero hash.
 fn counts(a: Allocator, svc: *Service, txid: [32]u8) !bool {
-    var q = cbor.MapBuilder.init(a);
-    try q.put("name", cbor.string(try admitName(a, txid)));
-    try q.put("latest", .{ .bool = true });
-    const rows = try svc.facts(q.value());
-    if (rows != .array or rows.array.len == 0) return false;
-    const id = sk.Id.fromValue(rows.array[rows.array.len - 1].get("id")) orelse return false;
-    return !id.isZero();
+    return (try topic.admitOf(svc, a, TOPIC, txid)) != null;
 }
 
-/// The newest version of `name` whose transaction counts, or null.
-pub fn current(a: Allocator, svc: *Service, name: []const u8) !?Outpoint {
+fn history(a: Allocator, svc: *Service, name: []const u8) ![]const Value {
     var q = cbor.MapBuilder.init(a);
     try q.put("name", cbor.string(name));
     const rows = try svc.facts(q.value());
     if (rows != .array) return error.BadFacts;
-    var i = rows.array.len;
+    return rows.array;
+}
+
+const Found = struct { at: Outpoint, version: Version };
+
+/// The newest version of `name` whose transaction counts, or null.
+fn newest(a: Allocator, svc: *Service, name: []const u8) !?Found {
+    const rows = try history(a, svc, name);
+    var i = rows.len;
     while (i > 0) {
         i -= 1;
-        const r = rows.array[i].get("record") orelse continue;
-        if (r == .null) continue;
-        const t = Value.bytesOf(r.get("txid")) orelse return error.BadFacts;
-        if (t.len != 32) return error.BadFacts;
-        const v = std.math.cast(u32, Value.intOf(r.get("vout")) orelse return error.BadFacts) orelse return error.BadFacts;
-        const txid: [32]u8 = t[0..32].*;
-        if (try counts(a, svc, txid)) return .{ .txid = txid, .vout = v };
+        const o = (try outpointOf(rows[i].get("record"))) orelse continue;
+        if (try counts(a, svc, o.txid)) return .{ .at = o, .version = Version.of(rows[i].get("version")) };
     }
     return null;
+}
+
+/// The newest version of `name` whose transaction counts, or null.
+pub fn current(a: Allocator, svc: *Service, name: []const u8) !?Outpoint {
+    return if (try newest(a, svc, name)) |f| f.at else null;
+}
+
+/// Whether the outpoint has a live spender in tm_opns: its latest spent fact names a transaction
+/// whose admit is live.
+fn spentLive(a: Allocator, svc: *Service, at: Outpoint) !bool {
+    var q = cbor.MapBuilder.init(a);
+    try q.put("name", cbor.string(try spentName(a, at)));
+    try q.put("latest", .{ .bool = true });
+    const rows = try svc.facts(q.value());
+    if (rows != .array or rows.array.len == 0) return false;
+    const row = rows.array[rows.array.len - 1];
+    const id = sk.Id.fromValue(row.get("id")) orelse return false;
+    if (id.isZero()) return false;
+    const by = c.store.bitcoinHash(Value.cidOf(row.get("id")) orelse return false) orelse return false;
+    return counts(a, svc, by);
+}
+
+/// Where the name of `origin` is now: the newest counting version of `opns/origin/<origin>`, or null
+/// (none, or burned: that output has a live spender and no newer counting outpoint).
+pub fn whereNow(a: Allocator, svc: *Service, origin: Outpoint) !?Outpoint {
+    const f = (try newest(a, svc, try originName(a, origin))) orelse return null;
+    if (try spentLive(a, svc, f.at)) return null;
+    return f.at;
+}
+
+/// The name's current output: its origin, then where that is now; null when never mined or burned.
+pub fn nameNow(a: Allocator, svc: *Service, name: []const u8) !?Outpoint {
+    const origin = (try current(a, svc, try nameName(a, name))) orelse return null;
+    return whereNow(a, svc, origin);
 }
 
 fn one(a: Allocator, o: Outpoint, context: ?[]const u8) !lookup.Answer {
@@ -146,15 +317,67 @@ fn one(a: Allocator, o: Outpoint, context: ?[]const u8) !lookup.Answer {
 
 const none: lookup.Answer = .{ .output_list = &.{} };
 
+const Listed = struct { at: Outpoint, name: []const u8, version: Version };
+
+fn newerFirst(_: void, x: Listed, y: Listed) bool {
+    return Version.lessThan(y.version, x.version);
+}
+
+/// The live listings: per name, the newest version of `opns/listed/<name>` whose output is in the
+/// topic (its transaction counts) and unspent there (no live spender: `overlay/spent/tm_opns/<outpoint>`),
+/// placed by that version; newest first, those before `before`, the first `limit`.
+fn listed(a: Allocator, svc: *Service, query: Value) !lookup.Answer {
+    var before: ?Version = null;
+    if (query.get("before")) |b| if (b != .null) {
+        if (b != .map) return error.BadQuery;
+        const t = Value.intOf(b.get("tick")) orelse return error.BadQuery;
+        const i = Value.intOf(b.get("i")) orelse return error.BadQuery;
+        before = .{ .tick = std.math.cast(i64, t) orelse return error.BadQuery, .i = std.math.cast(i64, i) orelse return error.BadQuery };
+    };
+    var limit: ?usize = null;
+    if (query.get("limit")) |l| if (l != .null) {
+        limit = std.math.cast(usize, Value.intOf(l) orelse return error.BadQuery) orelse return error.BadQuery;
+    };
+    var q = cbor.MapBuilder.init(a);
+    try q.put("prefix", cbor.string(listed_prefix));
+    try q.put("latest", .{ .bool = true });
+    const rows = try svc.facts(q.value());
+    if (rows != .array) return error.BadFacts;
+    var got: std.ArrayList(Listed) = .empty;
+    for (rows.array) |r| {
+        const full = Value.str(r.get("name")) orelse return error.BadFacts;
+        if (!std.mem.startsWith(u8, full, listed_prefix)) continue;
+        const name = full[listed_prefix.len..];
+        const hist = try history(a, svc, full);
+        var j = hist.len;
+        while (j > 0) {
+            j -= 1;
+            const o = (try outpointOf(hist[j].get("record"))) orelse continue;
+            if (!try counts(a, svc, o.txid)) continue;
+            if (try spentLive(a, svc, o)) continue;
+            const v = Version.of(hist[j].get("version"));
+            if (before) |b| if (!v.lessThan(b)) break;
+            try got.append(a, .{ .at = o, .name = name, .version = v });
+            break;
+        }
+    }
+    std.mem.sort(Listed, got.items, {}, newerFirst);
+    const n = if (limit) |l| @min(l, got.items.len) else got.items.len;
+    const outs = try a.alloc(lookup.Output, n);
+    for (got.items[0..n], outs) |x, *o| o.* = .{ .txid = x.at.txid, .vout = x.at.vout, .context = x.name };
+    return .{ .output_list = outs };
+}
+
 pub fn answer(a: Allocator, svc: *Service, query: Value) anyerror!lookup.Answer {
     if (query != .map) return error.BadQuery;
     const typ = Value.str(query.get("type")) orelse return error.BadQuery;
+    if (eql(u8, typ, "listed")) return listed(a, svc, query);
     const name = Value.str(query.get("name")) orelse return error.BadQuery;
     const is_name = eql(u8, typ, "name");
     if (!is_name and !eql(u8, typ, "mine")) return error.BadQuery;
     if (!mintable(name)) return none;
+    if (is_name) return if (try nameNow(a, svc, name)) |o| one(a, o, null) else none;
     if (try current(a, svc, try nameName(a, name))) |o| return one(a, o, null);
-    if (is_name) return none;
     var k = name.len;
     while (k > 0) {
         k -= 1;
@@ -165,7 +388,7 @@ pub fn answer(a: Allocator, svc: *Service, query: Value) anyerror!lookup.Answer 
 }
 
 pub fn metadata(_: Allocator, _: []const u8) anyerror!lookup.Metadata {
-    return .{ .name = "OpNS", .short_description = "OpNS: where a name's outpoint is, and which mine to mine a name from", .version = "0.3.0" };
+    return .{ .name = "OpNS", .short_description = "OpNS: where a name is now, which names are listed, and which mine to mine a name from", .version = "0.4.0" };
 }
 
 pub fn documentation(_: Allocator, _: []const u8) anyerror![]const u8 {
@@ -174,11 +397,15 @@ pub fn documentation(_: Allocator, _: []const u8) anyerror![]const u8 {
     \\
     \\BRC-24 queries, answered as output-lists (each output with its BEEF):
     \\
-    \\- `{"type": "name", "name": "<name>"}`: the name's output (output 2 of the mint that made it),
-    \\  or none.
-    \\- `{"type": "mine", "name": "<name>"}`: the name already mined: its output (output 2); else the
-    \\  mine to mine it from, the longest prefix of the name that stands (output 0 or 1), its context
-    \\  the prefix (empty for the root); else none.
+    \\- `{"type": "name", "name": "<name>"}`: the output the name is in now (no context; read the
+    \\  output's script for a listing or a published profile), or none (never mined, or burned).
+    \\- `{"type": "mine", "name": "<name>"}`: the name already mined: its origin (output 2 of the
+    \\  mint that made it); else the mine to mine it from, the longest prefix of the name that stands
+    \\  (output 0 or 1), its context the prefix (empty for the root); else none.
+    \\- `{"type": "listed", "before"?: {"tick", "i"}, "limit"?: <n>}`: the live listings (an OrdLock
+    \\  v2 output a name landed in, not yet spent: purchased or cancelled), newest first, each with
+    \\  context the name;
+    \\  `before` the version of the last row seen, `limit` the most rows (none given: all).
     \\
     \\A name that is empty or has a character outside `-`, `0-9`, `a-z` is answered as none.
     ;

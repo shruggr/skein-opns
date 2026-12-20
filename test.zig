@@ -210,7 +210,9 @@ const TOPIC = "tm_opns";
 
 const Row = struct { name: []const u8, tick: i64, i: i64, record: Value, id: []const u8 };
 
-/// The kernel as a program sees it: `facts` (`name` | `prefix`, `latest`), `state`, `stateId`.
+/// The kernel as a program sees it: `facts` (`name` | `prefix`, `latest`), `state`, `stateId`. Rows
+/// land in version order (tick, then i), so a read answers them in that order, as the kernel's prefix
+/// read does (skein kernel-zig src/index.zig `eventsRead`: sorted by version, oldest first).
 const Kernel = struct {
     a: Allocator,
     rows: std.ArrayList(Row) = .empty,
@@ -232,7 +234,22 @@ const Kernel = struct {
     pub fn facts(k: *Kernel, q: Value) !Value {
         var out_rows: std.ArrayList(Value) = .empty;
         const only_latest = if (q.get("latest")) |l| l == .bool and l.bool else false;
-        const n = Value.str(q.get("name")) orelse return error.TestPrefixQuery;
+        if (Value.str(q.get("prefix"))) |p| {
+            // Each name's rows (the last only, with `latest`), in version order.
+            for (k.rows.items, 0..) |r, at| {
+                if (!std.mem.startsWith(u8, r.name, p)) continue;
+                if (only_latest) {
+                    var later = false;
+                    for (k.rows.items[at + 1 ..]) |x| if (eql(u8, x.name, r.name)) {
+                        later = true;
+                    };
+                    if (later) continue;
+                }
+                try out_rows.append(k.a, try k.rowValue(r));
+            }
+            return .{ .array = out_rows.items };
+        }
+        const n = Value.str(q.get("name")) orelse return error.TestBadQuery;
         var last: ?Row = null;
         for (k.rows.items) |r| if (eql(u8, r.name, n)) {
             if (only_latest) last = r else try out_rows.append(k.a, try k.rowValue(r));
@@ -306,6 +323,34 @@ fn mk(a: Allocator, ins_: []const Out, outs: []const []const u8, salt: u32) ![]c
     return o.items;
 }
 
+/// An output: its locking script and satoshis.
+const O = struct { script: []const u8, sats: i64 = 1 };
+
+/// A transaction spending `ins_`, its outputs `outs` (any script length, any value), `salt` its lock
+/// time.
+fn mkv(a: Allocator, ins_: []const Out, outs: []const O, salt: u32) ![]const u8 {
+    var o: std.ArrayList(u8) = .empty;
+    try o.appendSlice(a, &.{ 1, 0, 0, 0, @intCast(ins_.len) });
+    for (ins_) |in| {
+        try o.appendSlice(a, &in.txid);
+        try o.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u32, in.vout)));
+        try o.appendSlice(a, &.{ 0, 0xff, 0xff, 0xff, 0xff });
+    }
+    try o.append(a, @intCast(outs.len));
+    for (outs) |x| {
+        try o.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(i64, x.sats)));
+        if (x.script.len < 0xfd) {
+            try o.append(a, @intCast(x.script.len));
+        } else {
+            try o.append(a, 0xfd);
+            try o.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u16, @intCast(x.script.len))));
+        }
+        try o.appendSlice(a, x.script);
+    }
+    try o.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u32, salt)));
+    return o.items;
+}
+
 /// `raw` with its lock time replaced by `salt`: the same inputs and outputs, another txid.
 fn relocked(a: Allocator, raw: []const u8, salt: u32) ![]const u8 {
     const out_ = try a.dupe(u8, raw);
@@ -315,8 +360,18 @@ fn relocked(a: Allocator, raw: []const u8, salt: u32) ![]const u8 {
 
 /// A BEEF V2 of `raw` alone, unproven (no source transaction carried), as the BEEF type's object.
 fn beefObject(a: Allocator, raw: []const u8) !Value {
+    return beefWith(a, &.{}, raw);
+}
+
+/// A BEEF V2 of `parents` (raw, in order) then `raw`, unproven, as the BEEF type's object.
+fn beefWith(a: Allocator, parents: []const []const u8, raw: []const u8) !Value {
     var o: std.ArrayList(u8) = .empty;
-    try o.appendSlice(a, &.{ 2, 0, 0xbe, 0xef, 0, 1, 0 });
+    try o.appendSlice(a, &.{ 2, 0, 0xbe, 0xef, 0, @intCast(parents.len + 1) });
+    for (parents) |p| {
+        try o.append(a, 0);
+        try o.appendSlice(a, p);
+    }
+    try o.append(a, 0);
     try o.appendSlice(a, raw);
     const t = switch (try w.record.take(a, o.items)) {
         .ok => |x| x,
@@ -363,31 +418,69 @@ fn liveAdmit(k: *Kernel, txid: [32]u8) !?[]u32 {
 
 const Played = struct { txid: [32]u8, took: bool, outputs: []const u32, retained: []const u32, removed: []const u32 };
 
-/// A submission of `raw` naming tm_opns, as skein-overlay's check and handler take it: the previous
-/// coins (src/submit.zig `previousCoins`), the topic's `identify`, "takes" (src/state.zig
-/// `Admit.takes`); when taken, the admit fact (src/state.zig `admitFact`) and the lookup service told
-/// each output admitted and each previous coin spent (src/calls.zig `admitted`), in one step.
-fn play(k: *Kernel, raw: []const u8) !Played {
-    const a = k.a;
-    const tx = try Tx.parse(a, raw);
-    const txid = w.beef.txidOf(raw);
+/// The engine's previous coins of `tx` in tm_opns (src/submit.zig `previousCoins`): the inputs whose
+/// source's live admit fact lists the source output.
+fn previousOf(k: *Kernel, tx: Tx) ![]u32 {
     var prev: std.ArrayList(u32) = .empty;
     for (tx.inputs, 0..) |in, i| {
         const outs = (try liveAdmit(k, in.previous_outpoint.txid.bytes)) orelse continue;
-        if (std.mem.indexOfScalar(u32, outs, in.previous_outpoint.index) != null) try prev.append(a, @intCast(i));
+        if (std.mem.indexOfScalar(u32, outs, in.previous_outpoint.index) != null) try prev.append(k.a, @intCast(i));
     }
-    const obj = try beefObject(a, raw);
-    var arg = cbor.MapBuilder.init(a);
+    return prev.items;
+}
+
+/// tm_opns's `identify` on `raw` in a BEEF carrying `parents` raw, the previous coins `prev`.
+fn identifyWith(k: *Kernel, raw: []const u8, parents: []const []const u8, prev: []const u32) !Value {
+    var arg = cbor.MapBuilder.init(k.a);
     try arg.put("topic", cbor.string(TOPIC));
-    try arg.put("beef", obj);
-    try arg.put("previousCoins", try uintValues(a, prev.items));
-    const ans = try topic.handle(k, opns_topic, "identify", arg.value());
+    try arg.put("beef", try beefWith(k.a, parents, raw));
+    try arg.put("previousCoins", try uintValues(k.a, prev));
+    return topic.handle(k, opns_topic, "identify", arg.value());
+}
+
+/// The error text tm_opns's `identify` fails with on `raw` (its BEEF carrying `parents`).
+fn refusal(k: *Kernel, raw: []const u8, parents: []const []const u8) ![]const u8 {
+    const tx = try Tx.parse(k.a, raw);
+    _ = identifyWith(k, raw, parents, try previousOf(k, tx)) catch |e| return sk.errorText(e);
+    return error.TestNotRefused;
+}
+
+/// The bitcoin-tx ID of a transaction (what a spent fact holds).
+fn txId(txid: [32]u8) sk.Id {
+    return sk.Id.fromCid(&w.store.hashCid(.tx, txid)).?;
+}
+
+/// `overlay/spent/tm_opns/<txid hex>.<vout>` (skein-overlay src/state.zig `spentName`).
+fn spentName(a: Allocator, txid: [32]u8, vout: u32) ![]const u8 {
+    return std.fmt.allocPrint(a, "overlay/spent/" ++ TOPIC ++ "/{s}.{d}", .{ &hexOf(txid), vout });
+}
+
+fn play(k: *Kernel, raw: []const u8) !Played {
+    return playWith(k, raw, &.{});
+}
+
+/// A submission of `raw` (its BEEF carrying `parents` raw) naming tm_opns, as skein-overlay's check
+/// and handler take it: the previous coins (src/submit.zig `previousCoins`), the topic's `identify`,
+/// "takes" (src/state.zig `Admit.takes`); when taken, `chain.beef`'s `chain/tx/<txid>` for every raw
+/// transaction of the BEEF, then in the handler's step the admit fact (src/state.zig `admitFact`), the
+/// spent fact of each previous coin = the subject's ID, and the lookup service told each output
+/// admitted and each previous coin spent (src/calls.zig `admitted`).
+fn playWith(k: *Kernel, raw: []const u8, parents: []const []const u8) !Played {
+    const a = k.a;
+    const tx = try Tx.parse(a, raw);
+    const txid = w.beef.txidOf(raw);
+    const prev = try previousOf(k, tx);
+    const obj = try beefWith(a, parents, raw);
+    const ans = try identifyWith(k, raw, parents, prev);
     const outputs = try uintsOf(a, ans.get("outputsToAdmit"));
     const retained = try uintsOf(a, ans.get("coinsToRetain"));
     var removed: std.ArrayList(u32) = .empty;
-    for (prev.items) |p| if (std.mem.indexOfScalar(u32, retained, p) == null) try removed.append(a, p);
-    const took = outputs.len > 0 or prev.items.len > 0;
+    for (prev) |p| if (std.mem.indexOfScalar(u32, retained, p) == null) try removed.append(a, p);
+    const took = outputs.len > 0 or prev.len > 0;
     if (took) {
+        k.tick += 1;
+        for (parents) |p| try putTx(k, p);
+        try putTx(k, raw);
         k.tick += 1;
         var m = cbor.MapBuilder.init(a);
         try m.put("event", cbor.string(try admitName(a, txid)));
@@ -395,9 +488,22 @@ fn play(k: *Kernel, raw: []const u8) !Played {
         try m.put("coinsToRetain", try uintValues(a, retained));
         try m.put("coinsRemoved", try uintValues(a, removed.items));
         _ = try k.state(m.value());
-        try told(k, txid, tx, outputs, prev.items, obj);
+        for (prev) |i| {
+            const op = tx.inputs[i].previous_outpoint;
+            try k.stateId(try spentName(a, op.txid.bytes, op.index), txId(txid));
+        }
+        try told(k, txid, tx, outputs, prev, obj);
     }
     return .{ .txid = txid, .took = took, .outputs = outputs, .retained = retained, .removed = removed.items };
+}
+
+/// `chain/tx/<txid>` = the transaction (the chain app's, as `chain.beef` states it), when it changes.
+fn putTx(k: *Kernel, raw: []const u8) !void {
+    const txid = w.beef.txidOf(raw);
+    const name = try std.fmt.allocPrint(k.a, "chain/tx/{s}", .{&hexOf(txid)});
+    const id = &w.store.hashCid(.tx, txid);
+    if (k.latest(name)) |r| if (eql(u8, r.id, id)) return;
+    try k.land(name, .{ .bytes = raw }, id);
 }
 
 const SERVICE = "ls_opns";
@@ -434,19 +540,24 @@ fn told(k: *Kernel, txid: [32]u8, tx: Tx, outputs: []const u32, previous: []cons
 }
 
 /// ROLLBACK as skein-overlay's src/submit.zig `rollback` ends: the admit fact to the dag-cbor zero
-/// hash, then ls_opns told `transactionRolledBack` (the coins given back named).
+/// hash, each coin it consumed given back (its spent fact to the bitcoin-tx zero hash: no other
+/// spender here), then ls_opns told `transactionRolledBack` (the coins given back named).
 fn rollback(k: *Kernel, raw: []const u8) !void {
     const a = k.a;
     const tx = try Tx.parse(a, raw);
     const txid = w.beef.txidOf(raw);
     const outs = (try liveAdmit(k, txid)) orelse return error.TestNotHeld;
+    const held = k.latest(try admitName(a, txid)).?.record;
+    const consumed = try std.mem.concat(a, u32, &.{ try uintsOf(a, held.get("coinsToRetain")), try uintsOf(a, held.get("coinsRemoved")) });
     k.tick += 1;
     try k.stateId(try admitName(a, txid), sk.Id.zero(.dag_cbor));
-    const gb = try a.alloc(Value, tx.inputs.len);
-    for (tx.inputs, gb) |in, *x| {
+    const gb = try a.alloc(Value, consumed.len);
+    for (consumed, gb) |i, *x| {
+        const op = tx.inputs[i].previous_outpoint;
+        try k.stateId(try spentName(a, op.txid.bytes, op.index), sk.Id.zero(.bitcoin_tx));
         var m = cbor.MapBuilder.init(a);
-        try m.put("txid", try hexValue(a, in.previous_outpoint.txid.bytes));
-        try m.put("outputIndex", cbor.int(in.previous_outpoint.index));
+        try m.put("txid", try hexValue(a, op.txid.bytes));
+        try m.put("outputIndex", cbor.int(op.index));
         x.* = m.value();
     }
     var m = cbor.MapBuilder.init(a);
@@ -470,14 +581,14 @@ fn restore(k: *Kernel, raw: []const u8) !void {
         held = r;
     };
     const h = held orelse return error.TestNeverHeld;
+    const prev = try previousOf(k, tx);
     k.tick += 1;
     try k.land(name, h.record, h.id);
-    var prev: std.ArrayList(u32) = .empty;
-    for (tx.inputs, 0..) |in, i| {
-        const outs = (try liveAdmit(k, in.previous_outpoint.txid.bytes)) orelse continue;
-        if (std.mem.indexOfScalar(u32, outs, in.previous_outpoint.index) != null) try prev.append(a, @intCast(i));
+    for (prev) |i| {
+        const op = tx.inputs[i].previous_outpoint;
+        try k.stateId(try spentName(a, op.txid.bytes, op.index), txId(txid));
     }
-    try told(k, txid, tx, try uintsOf(a, h.record.get("outputsToAdmit")), prev.items, try beefObject(a, raw));
+    try told(k, txid, tx, try uintsOf(a, h.record.get("outputsToAdmit")), prev, try beefObject(a, raw));
 }
 
 /// One output of a lookup answer.
@@ -597,7 +708,7 @@ test "topic: a transaction spending nothing the topic holds is not taken: a fund
     try testing.expectEqual(before, k.rows.items.len);
 }
 
-test "topic: a transfer of a held name output (output 2) admits nothing and retains nothing; the engine's part takes it as a spend only" {
+test "topic: a held name spent onto a 1,000-sat output is burned: taken as a spend only (nothing admitted, nothing retained, the coin removed); name answers none, mine still the origin" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -611,9 +722,10 @@ test "topic: a transfer of a held name output (output 2) admits nothing and reta
     try testing.expectEqualSlices(u32, &.{}, x.outputs);
     try testing.expectEqualSlices(u32, &.{}, x.retained);
     try testing.expectEqualSlices(u32, &.{0}, x.removed);
-    // ls_opns is told the name output spent and states nothing; the name still answers its origin.
+    // ls_opns is told the name output spent and states nothing; the name is burned.
     try testing.expectEqual(facts_before, k.under("opns/"));
-    try expectOne(try ask(&k, "name", "s"), txidOf(f, "935e2a47"), 2, null);
+    try expectNone(try ask(&k, "name", "s"));
+    try expectOne(try ask(&k, "mine", "s"), txidOf(f, "935e2a47"), 2, null);
 }
 
 test "metadata and documentation of both programs through the contracts" {
@@ -625,29 +737,30 @@ test "metadata and documentation of both programs through the contracts" {
     try arg.put("topic", cbor.string(TOPIC));
     const md = try topic.handle(&k, opns_topic, "metadata", arg.value());
     try testing.expectEqualStrings("OpNS", Value.str(md.get("name")).?);
-    try testing.expectEqualStrings("0.3.0", Value.str(md.get("version")).?);
+    try testing.expectEqualStrings("0.4.0", Value.str(md.get("version")).?);
     const doc = try topic.handle(&k, opns_topic, "documentation", arg.value());
     try testing.expect(std.mem.indexOf(u8, Value.str(doc.get("documentation")).?, "tm_opns") != null);
     var sarg = cbor.MapBuilder.init(a);
     try sarg.put("service", cbor.string(SERVICE));
     const lmd = try lookup.handle(&k, opns_lookup, "metadata", sarg.value());
     try testing.expectEqualStrings("OpNS", Value.str(lmd.get("name")).?);
-    try testing.expectEqualStrings("0.3.0", Value.str(lmd.get("version")).?);
+    try testing.expectEqualStrings("0.4.0", Value.str(lmd.get("version")).?);
     const ldoc = try lookup.handle(&k, opns_lookup, "documentation", sarg.value());
     try testing.expect(std.mem.indexOf(u8, Value.str(ldoc.get("documentation")).?, "ls_opns") != null);
 }
 
 // --- the lookup ---
 
-test "the tree from genesis: the connected lineage in order, each taken; per mint opns/mine/<node> (restated, vout 0), opns/mine/<child> (vout 1), opns/name/<child> (vout 2); the root opns/mine's four versions" {
+test "the tree from genesis: the connected lineage in order, each taken; per mint opns/mine/<node> (restated, vout 0), opns/mine/<child> (vout 1), opns/name/<child> (vout 2), opns/origin/<txid>.2 and opns/output/<txid>.2 (the origin itself); the root opns/mine's four versions" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const f = try Fixtures.load(a);
     var k: Kernel = .{ .a = a };
     try playAll(&k, try treeRaws(a, f));
-    // The genesis states the root; each of the six mints states three facts.
-    try testing.expectEqual(@as(usize, 1 + 6 * 3), k.under("opns/"));
+    // The genesis states the root; each of the six mints states five facts.
+    try testing.expectEqual(@as(usize, 1 + 6 * 5), k.under("opns/"));
+    try testing.expectEqual(@as(usize, 0), k.under("opns/listed/"));
     try expectVersions(&k, f, "opns/mine", &.{ .{ "58b7558e", 0 }, .{ "935e2a47", 0 }, .{ "2b00ff12", 0 }, .{ "2320c9d7", 0 } });
     try expectVersions(&k, f, "opns/mine/s", &.{ .{ "935e2a47", 1 }, .{ "29ad92e0", 0 }, .{ "613a8a5d", 0 } });
     try expectVersions(&k, f, "opns/mine/sh", &.{ .{ "29ad92e0", 1 }, .{ "2b17a6c5", 0 } });
@@ -657,6 +770,9 @@ test "the tree from genesis: the connected lineage in order, each taken; per min
     try expectVersions(&k, f, "opns/mine/sc", &.{.{ "613a8a5d", 1 }});
     for ([_][2][]const u8{ .{ "s", "935e2a47" }, .{ "j", "2b00ff12" }, .{ "sh", "29ad92e0" }, .{ "shr", "2b17a6c5" }, .{ "a", "2320c9d7" }, .{ "sc", "613a8a5d" } }) |x| {
         try expectVersions(&k, f, try std.fmt.allocPrint(a, "opns/name/{s}", .{x[0]}), &.{.{ x[1], 2 }});
+        const o = try std.fmt.allocPrint(a, "{s}.2", .{&hexOf(txidOf(f, x[1]))});
+        try expectVersions(&k, f, try std.fmt.allocPrint(a, "opns/origin/{s}", .{o}), &.{.{ x[1], 2 }});
+        try expectVersions(&k, f, try std.fmt.allocPrint(a, "opns/output/{s}", .{o}), &.{.{ x[1], 2 }});
     }
     // The content is {txid: 32 bytes, internal order, vout}.
     const r = k.latest("opns/name/shr").?;
@@ -759,11 +875,12 @@ test "the lookup writes nothing on outputSpent or transactionRolledBack, and not
     const f = try Fixtures.load(a);
     var k: Kernel = .{ .a = a };
     try playAll(&k, &.{f.get("58b7558e")});
-    // 935e2a47 admitted: its outputSpent (the genesis output) states nothing; the three outputs do.
+    // 935e2a47 admitted: its outputSpent (the genesis output) states nothing; the three outputs do
+    // (output 2 three facts: the name, its origin, the origin's output).
     try playAll(&k, &.{f.get("935e2a47")});
-    try testing.expectEqual(@as(usize, 1 + 3), k.under("opns/"));
+    try testing.expectEqual(@as(usize, 1 + 5), k.under("opns/"));
     try rollback(&k, f.get("935e2a47"));
-    try testing.expectEqual(@as(usize, 4), k.under("opns/"));
+    try testing.expectEqual(@as(usize, 6), k.under("opns/"));
     // The same admissions told for another topic: nothing.
     const raw = f.get("29ad92e0");
     for ([_]u32{ 0, 1, 2 }) |v| {
@@ -775,7 +892,7 @@ test "the lookup writes nothing on outputSpent or transactionRolledBack, and not
         try m.put("beef", try beefObject(a, raw));
         _ = try lookup.handle(&k, opns_lookup, "outputAdmittedByTopic", m.value());
     }
-    try testing.expectEqual(@as(usize, 4), k.under("opns/"));
+    try testing.expectEqual(@as(usize, 6), k.under("opns/"));
 }
 
 test "a mint-shaped admission whose output 0 does not decode (the id flipped): nothing stated, no failure" {
@@ -798,7 +915,7 @@ test "a mint-shaped admission whose output 0 does not decode (the id flipped): n
     try testing.expectEqual(@as(usize, 1), k.under("opns/"));
 }
 
-test "query: not a map, an unknown type, a name not a string: BadQuery" {
+test "query: not a map, an unknown type, a name not a string, a listed query's before or limit not as stated: BadQuery" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -811,7 +928,25 @@ test "query: not a map, an unknown type, a name not a string: BadQuery" {
     try bad_name.put("name", cbor.int(1));
     var no_type = cbor.MapBuilder.init(a);
     try no_type.put("name", cbor.string("s"));
-    for ([_]Value{ cbor.string("s"), bad_type.value(), bad_name.value(), no_type.value() }) |q| {
+    var bad_before = cbor.MapBuilder.init(a);
+    try bad_before.put("type", cbor.string("listed"));
+    try bad_before.put("before", cbor.int(3));
+    var half_before = cbor.MapBuilder.init(a);
+    try half_before.put("type", cbor.string("listed"));
+    try half_before.put("before", try (struct {
+        fn v(x: Allocator) !Value {
+            var m = cbor.MapBuilder.init(x);
+            try m.put("tick", cbor.int(3));
+            return m.value();
+        }
+    }).v(a));
+    var neg_limit = cbor.MapBuilder.init(a);
+    try neg_limit.put("type", cbor.string("listed"));
+    try neg_limit.put("limit", cbor.int(-1));
+    var str_limit = cbor.MapBuilder.init(a);
+    try str_limit.put("type", cbor.string("listed"));
+    try str_limit.put("limit", cbor.string("20"));
+    for ([_]Value{ cbor.string("s"), bad_type.value(), bad_name.value(), no_type.value(), bad_before.value(), half_before.value(), neg_limit.value(), str_limit.value() }) |q| {
         var arg = cbor.MapBuilder.init(a);
         try arg.put("service", cbor.string(SERVICE));
         try arg.put("query", q);
@@ -826,7 +961,7 @@ test "manifest: the app opns, its programs topic and lookup at bin/*.wasm, no ro
     const j = try std.json.parseFromSliceLeaky(std.json.Value, a, @embedFile("etc/app.json"), .{});
     try testing.expectEqualStrings("app", j.object.get("kind").?.string);
     try testing.expectEqualStrings("opns", j.object.get("name").?.string);
-    try testing.expectEqualStrings("0.3.0", j.object.get("version").?.string);
+    try testing.expectEqualStrings("0.4.0", j.object.get("version").?.string);
     const ps = j.object.get("programs").?.object;
     try testing.expectEqual(@as(usize, 2), ps.count());
     try testing.expectEqualStrings("bin/topic.wasm", ps.get("topic").?.string);
@@ -834,6 +969,335 @@ test "manifest: the app opns, its programs topic and lookup at bin/*.wasm, no ro
     try testing.expectEqual(@as(usize, 0), j.object.get("routes").?.array.items.len);
     try testing.expect(j.object.get("types") == null);
     try testing.expect(j.object.get("services") == null);
+}
+
+// --- names followed from their mint ---
+
+/// A name's origin in the fixtures: output 2 of the mint `p`.
+fn originOf(f: Fixtures, p: []const u8) Out {
+    return .{ .txid = txidOf(f, p), .vout = 2 };
+}
+
+/// A funding transaction from nowhere (not held, never submitted): outputs of the given values.
+fn funding(a: Allocator, sats: []const i64, salt: u32) ![]const u8 {
+    const outs = try a.alloc(O, sats.len);
+    for (sats, outs) |v, *o| o.* = .{ .script = "\x51", .sats = v };
+    return mkv(a, &.{.{ .txid = @splat(@intCast(salt % 251 + 1)), .vout = 0 }}, outs, salt);
+}
+
+fn outAt(raw: []const u8, vout: u32) Out {
+    return .{ .txid = w.beef.txidOf(raw), .vout = vout };
+}
+
+/// Every version of `opns/origin/<origin>`, oldest first.
+fn landings(k: *Kernel, origin: Out) ![]const Out {
+    return versionsOf(k, try std.fmt.allocPrint(k.a, "opns/origin/{s}.{d}", .{ &hexOf(origin.txid), origin.vout }));
+}
+
+fn expectOuts(want: []const Out, got: []const Out) !void {
+    try testing.expectEqual(want.len, got.len);
+    for (want, got) |x, g| {
+        try testing.expectEqualSlices(u8, &x.txid, &g.txid);
+        try testing.expectEqual(x.vout, g.vout);
+    }
+}
+
+/// The latest `opns/output/<outpoint>`: the origin the outpoint names.
+fn originAt(k: *Kernel, o: Out) !Out {
+    const r = k.latest(try std.fmt.allocPrint(k.a, "opns/output/{s}.{d}", .{ &hexOf(o.txid), o.vout })).?;
+    const t = Value.bytesOf(r.record.get("txid")).?;
+    return .{ .txid = t[0..32].*, .vout = @intCast(Value.intOf(r.record.get("vout")).?) };
+}
+
+test "topic + lookup: a name followed from its mint: moved to output 0 (the name first), then to output 2 behind a funding input carried raw in the BEEF; each landing admitted, the coin removed, not retained; opns/origin one version per landing, opns/output per outpoint, opns/name once; name answers the newest, mine the origin" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try Fixtures.load(a);
+    var k: Kernel = .{ .a = a };
+    try playAll(&k, try treeRaws(a, f));
+    const s = originOf(f, "935e2a47");
+    const fund = try funding(a, &.{ 10000, 500 }, 41);
+    const t1 = try mkv(a, &.{ s, outAt(fund, 1) }, &.{ .{ .script = "\x51", .sats = 1 }, .{ .script = "\x51", .sats = 400 } }, 42);
+    const x1 = try playWith(&k, t1, &.{fund});
+    try testing.expectEqualSlices(u32, &.{0}, x1.outputs);
+    try testing.expectEqualSlices(u32, &.{}, x1.retained);
+    try testing.expectEqualSlices(u32, &.{0}, x1.removed);
+    // The purchase's shape: front funding, the name, more funding; cushion, payout, receive, change.
+    const front = try funding(a, &.{ 10000, 500 }, 43);
+    const t2 = try mkv(a, &.{ outAt(front, 0), outAt(t1, 0), outAt(front, 1) }, &.{ .{ .script = "\x51", .sats = 9000 }, .{ .script = "\x52", .sats = 1000 }, .{ .script = "\x53", .sats = 1 }, .{ .script = "\x51", .sats = 499 } }, 44);
+    const x2 = try playWith(&k, t2, &.{front});
+    try testing.expectEqualSlices(u32, &.{2}, x2.outputs);
+    try testing.expectEqualSlices(u32, &.{}, x2.retained);
+    try testing.expectEqualSlices(u32, &.{1}, x2.removed);
+    try expectOuts(&.{ s, outAt(t1, 0), outAt(t2, 2) }, try landings(&k, s));
+    for ([_]Out{ s, outAt(t1, 0), outAt(t2, 2) }) |o| try expectOuts(&.{s}, &.{try originAt(&k, o)});
+    try testing.expectEqual(@as(usize, 1), k.versions("opns/name/s"));
+    try expectOne(try ask(&k, "name", "s"), outAt(t2, 2).txid, 2, null);
+    try expectOne(try ask(&k, "mine", "s"), s.txid, 2, null);
+    // The other names are where they were.
+    try expectOne(try ask(&k, "name", "shr"), txidOf(f, "2b17a6c5"), 2, null);
+}
+
+test "topic + lookup: burns: into the payout (a larger output), all paid as fee: nothing admitted, the coin removed; name answers none, mine the origin; the burner rolled back: the name answers its last output again" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try Fixtures.load(a);
+    var k: Kernel = .{ .a = a };
+    try playAll(&k, try treeRaws(a, f));
+    const s = originOf(f, "935e2a47");
+    const t1 = try mkv(a, &.{s}, &.{.{ .script = "\x51", .sats = 1 }}, 51);
+    _ = try play(&k, t1);
+    const fund = try funding(a, &.{5000}, 52);
+    // The name onto the payout: inputs [name, funding], outputs [payout 1000, 1, change].
+    const burn = try mkv(a, &.{ outAt(t1, 0), outAt(fund, 0) }, &.{ .{ .script = "\x51", .sats = 1000 }, .{ .script = "\x51", .sats = 1 }, .{ .script = "\x51", .sats = 3998 } }, 53);
+    const before = k.under("opns/");
+    const x = try play(&k, burn);
+    try testing.expect(x.took);
+    try testing.expectEqualSlices(u32, &.{}, x.outputs);
+    try testing.expectEqualSlices(u32, &.{0}, x.removed);
+    try testing.expectEqual(before, k.under("opns/"));
+    try expectNone(try ask(&k, "name", "s"));
+    try expectOne(try ask(&k, "mine", "s"), s.txid, 2, null);
+    try rollback(&k, burn);
+    try expectOne(try ask(&k, "name", "s"), outAt(t1, 0).txid, 0, null);
+    // All paid as fee: no outputs reach it.
+    const fee = try mkv(a, &.{outAt(t1, 0)}, &.{}, 54);
+    const y = try play(&k, fee);
+    try testing.expect(y.took);
+    try testing.expectEqualSlices(u32, &.{}, y.outputs);
+    try expectNone(try ask(&k, "name", "s"));
+}
+
+test "topic + lookup: a move rolled back: the name answers the output before it; restored: the move again" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try Fixtures.load(a);
+    var k: Kernel = .{ .a = a };
+    try playAll(&k, try treeRaws(a, f));
+    const s = originOf(f, "935e2a47");
+    const t1 = try mkv(a, &.{s}, &.{.{ .script = "\x51", .sats = 1 }}, 61);
+    const t2 = try mkv(a, &.{outAt(t1, 0)}, &.{ .{ .script = "\x52", .sats = 0 }, .{ .script = "\x51", .sats = 1 } }, 62);
+    try playAll(&k, &.{ t1, t2 });
+    try expectOne(try ask(&k, "name", "s"), outAt(t2, 1).txid, 1, null);
+    const n = k.under("opns/");
+    try rollback(&k, t2);
+    try testing.expectEqual(n, k.under("opns/"));
+    try expectOne(try ask(&k, "name", "s"), outAt(t1, 0).txid, 0, null);
+    try rollback(&k, t1);
+    try expectOne(try ask(&k, "name", "s"), s.txid, 2, null);
+    try restore(&k, t1);
+    try expectOne(try ask(&k, "name", "s"), outAt(t1, 0).txid, 0, null);
+    try restore(&k, t2);
+    try expectOne(try ask(&k, "name", "s"), outAt(t2, 1).txid, 1, null);
+}
+
+test "topic: two names spent after one funding input (a batch purchase) land on outputs 3 and 4" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try Fixtures.load(a);
+    var k: Kernel = .{ .a = a };
+    try playAll(&k, try treeRaws(a, f));
+    const fund = try funding(a, &.{ 10000, 500 }, 71);
+    const batch = try mkv(a, &.{ outAt(fund, 0), originOf(f, "935e2a47"), originOf(f, "2b00ff12"), outAt(fund, 1) }, &.{
+        .{ .script = "\x51", .sats = 7000 }, .{ .script = "\x51", .sats = 1000 }, .{ .script = "\x51", .sats = 2000 },
+        .{ .script = "\x51", .sats = 1 },    .{ .script = "\x51", .sats = 1 },    .{ .script = "\x51", .sats = 498 },
+    }, 72);
+    const x = try playWith(&k, batch, &.{fund});
+    try testing.expectEqualSlices(u32, &.{ 3, 4 }, x.outputs);
+    try testing.expectEqualSlices(u32, &.{ 1, 2 }, x.removed);
+    try expectOne(try ask(&k, "name", "s"), outAt(batch, 3).txid, 3, null);
+    try expectOne(try ask(&k, "name", "j"), outAt(batch, 4).txid, 4, null);
+}
+
+test "topic: a count that needs a value it cannot read fails MissingParents naming exactly that source (not an input after the name); the same transaction with it carried raw is admitted" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try Fixtures.load(a);
+    var k: Kernel = .{ .a = a };
+    try playAll(&k, try treeRaws(a, f));
+    const front = try funding(a, &.{ 10000, 500 }, 81);
+    const after = try funding(a, &.{500}, 82);
+    const t = try mkv(a, &.{ outAt(front, 0), originOf(f, "935e2a47"), outAt(after, 0) }, &.{ .{ .script = "\x51", .sats = 10000 }, .{ .script = "\x51", .sats = 1 }, .{ .script = "\x51", .sats = 499 } }, 83);
+    const n = k.rows.items.len;
+    const text = try refusal(&k, t, &.{});
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "MissingParents: {s}", .{&hexOf(w.beef.txidOf(front))}), text);
+    try testing.expectEqual(n, k.rows.items.len);
+    const x = try playWith(&k, t, &.{front});
+    try testing.expectEqualSlices(u32, &.{1}, x.outputs);
+    // A name that needs no source (input 0) is judged with nothing carried.
+    const t2 = try mkv(a, &.{ outAt(t, 1), outAt(after, 0) }, &.{ .{ .script = "\x51", .sats = 1 }, .{ .script = "\x51", .sats = 400 } }, 84);
+    try testing.expectEqualSlices(u32, &.{0}, (try play(&k, t2)).outputs);
+}
+
+test "topic + lookup: a name moved into an output whose script is the mine covenant with a forged state (a real node's script, copied) is a NAME; a spend of it is judged a transfer: no outputs 0, 1, 2 by position, no opns/mine or opns/name written" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try Fixtures.load(a);
+    var k: Kernel = .{ .a = a };
+    try playAll(&k, try treeRaws(a, f));
+    const s = originOf(f, "935e2a47");
+    const m = try f.tx(a, "4953bef7"); // a mint not in the tree: node "bitcoins", child "bitcoinsa"
+    const node = out(try f.tx(a, "935e2a47"), 0); // decodes as this tree's root node
+    try testing.expect(contract.decode(node) != null);
+    const t1 = try mkv(a, &.{s}, &.{.{ .script = node, .sats = 1 }}, 91);
+    const x1 = try play(&k, t1);
+    try testing.expectEqualSlices(u32, &.{0}, x1.outputs);
+    try testing.expectEqualSlices(u32, &.{}, x1.retained);
+    try expectOne(try ask(&k, "name", "s"), outAt(t1, 0).txid, 0, null);
+    const mines = k.under("opns/mine");
+    const names = k.under("opns/name/");
+    // Spend it as a mint would be spent: outputs copied from a real mint (two nodes and a name).
+    const t2 = try mkv(a, &.{outAt(t1, 0)}, &.{ .{ .script = out(m, 0), .sats = 1 }, .{ .script = out(m, 1), .sats = 1 }, .{ .script = out(m, 2), .sats = 1 } }, 92);
+    const x2 = try play(&k, t2);
+    try testing.expectEqualSlices(u32, &.{0}, x2.outputs);
+    try testing.expectEqualSlices(u32, &.{}, x2.retained);
+    try testing.expectEqualSlices(u32, &.{0}, x2.removed);
+    try testing.expectEqual(mines, k.under("opns/mine"));
+    try testing.expectEqual(names, k.under("opns/name/"));
+    try expectNone(try ask(&k, "name", "bitcoinsa"));
+    try expectOne(try ask(&k, "mine", "bitcoinsa"), txidOf(f, "2320c9d7"), 0, "");
+    try expectOne(try ask(&k, "name", "s"), outAt(t2, 0).txid, 0, null);
+}
+
+test "topic + lookup: a mint that also spends a name: outputs 0, 1, 2 by position, the mine retained, the name removed; landing on output 1 the name gets no new output and reads as burned; landing on output 3 it moves there" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try Fixtures.load(a);
+    var k: Kernel = .{ .a = a };
+    try playAll(&k, try treeRaws(a, f));
+    const m = try f.tx(a, "4953bef7");
+    const mine: Out = .{ .txid = txidOf(f, "2b17a6c5"), .vout = 1 }; // the mine "shr", 1 sat
+    const t = try mkv(a, &.{ mine, originOf(f, "935e2a47") }, &.{ .{ .script = out(m, 0), .sats = 1 }, .{ .script = out(m, 1), .sats = 1 }, .{ .script = out(m, 2), .sats = 1 } }, 101);
+    const x = try play(&k, t);
+    try testing.expectEqualSlices(u32, &.{ 0, 1, 2 }, x.outputs);
+    try testing.expectEqualSlices(u32, &.{0}, x.retained);
+    try testing.expectEqualSlices(u32, &.{1}, x.removed);
+    try expectNone(try ask(&k, "name", "s"));
+    try expectOne(try ask(&k, "name", "bitcoinsa"), outAt(t, 2).txid, 2, null);
+    try expectOne(try ask(&k, "mine", "bitcoinsx"), outAt(t, 0).txid, 0, "bitcoins");
+    // Another: the mine "sh" restated at 2b17a6c5:0, a 2-sat funding input, the name "j": S = 4, output 3.
+    const fund = try funding(a, &.{2}, 102);
+    const t2 = try mkv(a, &.{ .{ .txid = txidOf(f, "2b17a6c5"), .vout = 0 }, outAt(fund, 0), originOf(f, "2b00ff12") }, &.{ .{ .script = out(m, 0), .sats = 1 }, .{ .script = out(m, 1), .sats = 1 }, .{ .script = out(m, 2), .sats = 1 }, .{ .script = "\x51", .sats = 1 } }, 103);
+    const y = try playWith(&k, t2, &.{fund});
+    try testing.expectEqualSlices(u32, &.{ 0, 1, 2, 3 }, y.outputs);
+    try testing.expectEqualSlices(u32, &.{0}, y.retained);
+    try testing.expectEqualSlices(u32, &.{2}, y.removed);
+    try expectOne(try ask(&k, "name", "j"), outAt(t2, 3).txid, 3, null);
+}
+
+test "topic: a rolled-back mint's children are no longer mines: a spend of its output 1 is not taken, and judged with that coin named it is a name (no outputs 0, 1, 2)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try Fixtures.load(a);
+    var k: Kernel = .{ .a = a };
+    try playAll(&k, try treeRaws(a, f));
+    const child: Out = .{ .txid = txidOf(f, "2b17a6c5"), .vout = 1 };
+    const t = try mkv(a, &.{child}, &.{ .{ .script = "\x51", .sats = 1 }, .{ .script = "\x51", .sats = 1 }, .{ .script = "\x51", .sats = 1 } }, 111);
+    const live = try identifyWith(&k, t, &.{}, &.{0});
+    try testing.expectEqualSlices(u32, &.{ 0, 1, 2 }, try uintsOf(a, live.get("outputsToAdmit")));
+    try testing.expectEqualSlices(u32, &.{0}, try uintsOf(a, live.get("coinsToRetain")));
+    try rollback(&k, f.get("2b17a6c5"));
+    try testing.expect(!(try play(&k, t)).took);
+    const judged = try identifyWith(&k, t, &.{}, &.{0});
+    try testing.expectEqualSlices(u32, &.{0}, try uintsOf(a, judged.get("outputsToAdmit")));
+    try testing.expectEqualSlices(u32, &.{}, try uintsOf(a, judged.get("coinsToRetain")));
+}
+
+/// `lookup {service, query: {type: "listed", before?, limit?}}`: the output-list's outputs.
+fn askListed(k: *Kernel, before: ?[2]i64, limit: ?i64) ![]const Got {
+    const a = k.a;
+    var q = cbor.MapBuilder.init(a);
+    try q.put("type", cbor.string("listed"));
+    if (before) |b| {
+        var v = cbor.MapBuilder.init(a);
+        try v.put("tick", cbor.int(b[0]));
+        try v.put("i", cbor.int(b[1]));
+        try q.put("before", v.value());
+    }
+    if (limit) |l| try q.put("limit", cbor.int(l));
+    var arg = cbor.MapBuilder.init(a);
+    try arg.put("service", cbor.string(SERVICE));
+    try arg.put("query", q.value());
+    const ans = try lookup.handle(k, opns_lookup, "lookup", arg.value());
+    const outs = ans.get("outputs").?.array;
+    const got = try a.alloc(Got, outs.len);
+    for (outs, got) |o, *g| g.* = .{
+        .txid = try hdr.fromHex(Value.str(o.get("txid")).?),
+        .vout = @intCast(Value.intOf(o.get("outputIndex")).?),
+        .context = Value.bytesOf(o.get("context")),
+    };
+    return got;
+}
+
+fn expectListed(got: []const Got, want: []const struct { Out, []const u8 }) !void {
+    try testing.expectEqual(want.len, got.len);
+    for (want, got) |x, g| {
+        try testing.expectEqualSlices(u8, &x[0].txid, &g.txid);
+        try testing.expectEqual(x[0].vout, g.vout);
+        try testing.expectEqualStrings(x[1], g.context.?);
+    }
+}
+
+/// The version of the latest `opns/listed/<name>`.
+fn listedVersion(k: *Kernel, name: []const u8) ![2]i64 {
+    const r = k.latest(try std.fmt.allocPrint(k.a, "opns/listed/{s}", .{name})).?;
+    return .{ r.tick, r.i };
+}
+
+test "lookup: listings: a name landing on an OrdLock v2 output states opns/listed/<name>; listed answers the live ones (unspent in the topic) newest first, context the name; bought, burned or cancelled (spent): left out, nothing written; a purchase rolled back: live again; listed again: the newest; before and limit page" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try Fixtures.load(a);
+    var k: Kernel = .{ .a = a };
+    try playAll(&k, try treeRaws(a, f));
+    try expectListed(try askListed(&k, null, null), &.{});
+    const vector = try hexFile(a, "src/fixtures/ordlock/v2_listing_vector.hex");
+    var listings: [4][]const u8 = undefined;
+    for ([_][]const u8{ "935e2a47", "2b00ff12", "29ad92e0", "2b17a6c5" }, &listings, 0..) |p, *l, i| {
+        l.* = try mkv(a, &.{originOf(f, p)}, &.{.{ .script = vector, .sats = 1 }}, @intCast(120 + i));
+        try testing.expectEqualSlices(u32, &.{0}, (try play(&k, l.*)).outputs);
+    }
+    try testing.expectEqual(@as(usize, 4), k.under("opns/listed/"));
+    // The name query answers the listing output itself, no context.
+    try expectOne(try ask(&k, "name", "sh"), outAt(listings[2], 0).txid, 0, null);
+    try expectListed(try askListed(&k, null, null), &.{ .{ outAt(listings[3], 0), "shr" }, .{ outAt(listings[2], 0), "sh" }, .{ outAt(listings[1], 0), "j" }, .{ outAt(listings[0], 0), "s" } });
+    // Bought: "j" moves on to the buyer (front funding 1000, the listing, more funding).
+    const front = try funding(a, &.{ 1000, 500 }, 131);
+    const buy = try mkv(a, &.{ outAt(front, 0), outAt(listings[1], 0), outAt(front, 1) }, &.{ .{ .script = "\x51", .sats = 0 }, .{ .script = "\x51", .sats = 1000 }, .{ .script = "\x53", .sats = 1 }, .{ .script = "\x51", .sats = 499 } }, 132);
+    const n = k.under("opns/listed/");
+    try testing.expectEqualSlices(u32, &.{2}, (try playWith(&k, buy, &.{front})).outputs);
+    try testing.expectEqual(n, k.under("opns/listed/"));
+    // Burned: "sh" paid as fee.
+    _ = try play(&k, try mkv(a, &.{outAt(listings[2], 0)}, &.{}, 133));
+    try expectListed(try askListed(&k, null, null), &.{ .{ outAt(listings[3], 0), "shr" }, .{ outAt(listings[0], 0), "s" } });
+    // Paging: the first row, then the rows before its version.
+    try expectListed(try askListed(&k, null, 1), &.{.{ outAt(listings[3], 0), "shr" }});
+    try expectListed(try askListed(&k, try listedVersion(&k, "shr"), 1), &.{.{ outAt(listings[0], 0), "s" }});
+    try expectListed(try askListed(&k, try listedVersion(&k, "s"), null), &.{});
+    try expectListed(try askListed(&k, null, 0), &.{});
+    // The purchase rolled back: "j" is listed again (its listing output current again).
+    try rollback(&k, buy);
+    try expectListed(try askListed(&k, null, null), &.{ .{ outAt(listings[3], 0), "shr" }, .{ outAt(listings[1], 0), "j" }, .{ outAt(listings[0], 0), "s" } });
+    // Cancelled: "s" spent back to a plain 1-sat output; the listing is spent, nothing written for it.
+    const m = k.under("opns/listed/");
+    const cancel = try mkv(a, &.{ outAt(listings[0], 0), outAt(front, 1) }, &.{ .{ .script = "\x51", .sats = 1 }, .{ .script = "\x51", .sats = 490 } }, 134);
+    try testing.expectEqualSlices(u32, &.{0}, (try playWith(&k, cancel, &.{front})).outputs);
+    try testing.expectEqual(m, k.under("opns/listed/"));
+    try expectListed(try askListed(&k, null, null), &.{ .{ outAt(listings[3], 0), "shr" }, .{ outAt(listings[1], 0), "j" } });
+    try expectOne(try ask(&k, "name", "s"), outAt(cancel, 0).txid, 0, null);
+    // Listed again by its owner: a new listing output, the newest row.
+    const relist = try mkv(a, &.{outAt(cancel, 0)}, &.{.{ .script = vector, .sats = 1 }}, 135);
+    _ = try play(&k, relist);
+    try expectListed(try askListed(&k, null, null), &.{ .{ outAt(relist, 0), "s" }, .{ outAt(listings[3], 0), "shr" }, .{ outAt(listings[1], 0), "j" } });
 }
 
 // --- the ordinal landing (src/ordinal.zig) ---

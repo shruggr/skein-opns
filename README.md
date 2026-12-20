@@ -1,9 +1,9 @@
 # skein-opns
 
-OpNS on skein next: the app `opns` (0.3.0), a topic manager and a lookup service that skein-overlay's
+OpNS on skein next: the app `opns` (0.4.0), a topic manager and a lookup service that skein-overlay's
 overlay app runs, for the one mainnet OpNS tree (genesis
-`58b7558ea379f24266c7e2f5fe321992ad9a724fd7a87423ba412677179ccb25_0`). It is the base: the mint tree.
-Following a name after its mint is not part of it.
+`58b7558ea379f24266c7e2f5fe321992ad9a724fd7a87423ba412677179ccb25_0`): the mint tree, and every name
+it mints followed from its mint forward.
 
 LOCAL ONLY on `next`: no remote; skein-overlay is a path dependency (`../wt-skein-overlay-next`).
 
@@ -17,27 +17,48 @@ programs with the overlay as `<app>.<program>`:
 /overlay/registerLookup  {service: ls_opns, program: opns.lookup}
 ```
 
-- **`topic`** (`tm_opns`, `src/topic.zig`). It admits the genesis's output 0. For a transaction that
-  spends a mine the topic holds, it admits outputs 0, 1, 2 (the mine restated, the child mine, the
-  name) and retains the mine. Anything else has nothing to do with the topic. It reads outputs by
-  position and reads no script. The covenant and its proof of work are checked by the chain app's
-  check `chain.beef`. The topic states no facts.
+- **`topic`** (`tm_opns`, `src/topic.zig`, with `src/rule.zig`). It admits the genesis's output 0.
+  A held coin is a MINE when it is the genesis output, or output 0 or 1 of a transaction the topic
+  took as a mint (its own admit fact retains a coin); every other held coin is a NAME, whatever its
+  script. For a transaction that spends a mine it admits outputs 0, 1, 2 (the mine restated, the
+  child mine, the name) and retains the mine. For each name it spends it counts the name's satoshi
+  forward (BRC-159, `src/ordinal.zig`): landing on a 1-satoshi output admits that output; landing
+  anywhere else admits nothing and the name is burned (in a mint, landing on output 0, 1 or 2 too).
+  Name coins are never retained. A count that needs an input value it cannot read (not in the BEEF,
+  no `chain/tx` held) is refused with MissingParents naming exactly those sources; send the
+  transaction again with them carried raw in its BEEF. The covenant and its proof of work are checked
+  by the chain app's check `chain.beef`. The topic states no facts.
 - **`lookup`** (`ls_opns`, `src/lookup.zig`). It states its own facts, each `{txid: 32 bytes (internal
-  order), vout}`:
-  - `opns/name/<name>`: the name's outpoint (the mint's output 2);
+  order), vout}`; `<txid hex>` is display order:
+  - `opns/name/<name>`: the name's origin (the mint's output 2), stated once;
+  - `opns/origin/<txid hex>.<vout>`: for an origin, the outpoint the name is in, one version per
+    landing (the origin itself first);
+  - `opns/output/<txid hex>.<vout>`: for each outpoint a name is in, its origin;
+  - `opns/listed/<name>`: an outpoint the name landed in whose script is an OrdLock v2 listing
+    (`src/ordlock.zig`); nothing is stated when a listing ends (it is live while unspent in the topic);
   - `opns/mine/<prefix>`: the mine's outpoint as it stands now (`opns/mine` for the root).
 
   It states them only when an output of `tm_opns` is admitted, and writes nothing on a spend or a
   rollback. A version counts when the overlay's `overlay/admit/tm_opns/<txid>` of its transaction is
-  not the zero hash. A read takes the newest version that counts.
+  stated and not the zero hash. A name's current output is the newest counting version of its
+  origin's `opns/origin`; it is burned when that output has a live spender in the topic
+  (`overlay/spent/tm_opns/<outpoint>`) and no newer counting version.
 - **The reads**, through `POST /overlay/lookup {service: "ls_opns", query}`:
-  - `{type: "name", name}`: the name's output, or none;
-  - `{type: "mine", name}`: if the name is mined, its output (index 2); otherwise the mine of its
-    longest standing prefix (index 0 or 1), its context the prefix; otherwise none.
+  - `{type: "name", name}`: the output the name is in now (no context), or none (never mined, or
+    burned);
+  - `{type: "mine", name}`: if the name is mined, its origin (index 2); otherwise the mine of its
+    longest standing prefix (index 0 or 1), its context the prefix; otherwise none;
+  - `{type: "listed", before?, limit?}`: the live listings (a listing output in the topic with no
+    live spender there: a purchase or a cancel spends it), newest first (by the version of the
+    `opns/listed` fact naming it), each with context the name; `before`
+    (`{tick, i}`) the version of the last row seen, `limit` the most rows (none given: all).
 
   The overlay adds each output's BEEF.
+- `src/bind.zig`: the published profile (PushDrop bind) reader and its check, for the registration
+  piece; the lookup does not run it.
 - `src/contract.zig`: the tree's constants (genesis, difficulty, contract prefix) and the decoder.
-- `src/fixtures/opns/`: 33 mainnet transactions (see its `SOURCE`).
+- `src/fixtures/opns/`: 33 mainnet transactions (see its `SOURCE`); `src/fixtures/ordlock/`: the
+  OrdLock v2 listing vector.
 
 ## The host
 
