@@ -1,0 +1,4 @@
+v2_listing_vector.hex: the canonical OrdLock v2 listing script (526 bytes, hex), copied byte for byte from
+ordlock-v2 `runar/artifacts/v2_listing_vector.hex` at bbbb794. Made by ordlock-v2
+`harness/gen_vector_test.go` (`TestCanonicalV2ListingVectorMatchesArtifact`): seller = twenty 0x11 bytes,
+payOutput = 1,000 satoshis to P2PKH of twenty 0x22 bytes.

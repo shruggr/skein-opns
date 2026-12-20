@@ -17,6 +17,9 @@ const ins = @import("inscription");
 const contract = @import("src/contract.zig");
 const opns_topic = @import("src/topic.zig");
 const opns_lookup = @import("src/lookup.zig");
+const ordinal = @import("src/ordinal.zig");
+const ordlock = @import("src/ordlock.zig");
+const bind = @import("src/bind.zig");
 
 const bsvz = w.bsvz;
 const Value = cbor.Value;
@@ -831,4 +834,364 @@ test "manifest: the app opns, its programs topic and lookup at bin/*.wasm, no ro
     try testing.expectEqual(@as(usize, 0), j.object.get("routes").?.array.items.len);
     try testing.expect(j.object.get("types") == null);
     try testing.expect(j.object.get("services") == null);
+}
+
+// --- the ordinal landing (src/ordinal.zig) ---
+
+/// Input values by index (null: not readable), as `ordinal.land` asks them.
+const Values = struct {
+    v: []const ?i64,
+    pub fn satoshis(s: Values, i: usize) !?i64 {
+        return s.v[i];
+    }
+};
+
+/// A source that must not be asked (the count reads no input before `vin`).
+const NoReads = struct {
+    pub fn satoshis(_: NoReads, _: usize) !?i64 {
+        return error.TestSourceRead;
+    }
+};
+
+/// A transaction with `inputs` inputs (distinct made-up sources, empty unlocking scripts) and outputs
+/// of the given values (empty locking scripts).
+fn valued(a: Allocator, inputs: usize, outputs: []const i64) !Tx {
+    var o: std.ArrayList(u8) = .empty;
+    try o.appendSlice(a, &.{ 1, 0, 0, 0, @intCast(inputs) });
+    for (0..inputs) |i| {
+        try o.appendSlice(a, &@as([32]u8, @splat(@intCast(i + 1))));
+        try o.appendSlice(a, &.{ 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff });
+    }
+    try o.append(a, @intCast(outputs.len));
+    for (outputs) |v| {
+        try o.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(i64, v)));
+        try o.append(a, 0);
+    }
+    try o.appendSlice(a, &.{ 0, 0, 0, 0 });
+    return Tx.parse(a, o.items);
+}
+
+fn expectLanding(a: Allocator, inputs: []const ?i64, outputs: []const i64, vin: u32, want: ordinal.Landing) !void {
+    const t = try valued(a, inputs.len, outputs);
+    const got = try ordinal.land(t, vin, Values{ .v = inputs });
+    try testing.expectEqualDeep(want, got);
+}
+
+const max = std.math.maxInt(i64);
+
+test "land: BRC-159's examples (simple transfer; counts, not indexes; inside a larger output; two tokens)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try expectLanding(a, &.{ 1, 10000 }, &.{ 1, 4000, 5998 }, 0, .{ .to = 0 });
+    try expectLanding(a, &.{ 3000, 1, 5000 }, &.{ 2000, 1000, 1, 4999 }, 1, .{ .to = 2 });
+    try expectLanding(a, &.{ 3000, 1, 5000 }, &.{ 2000, 1001, 4999 }, 1, .{ .burned = 1 });
+    try expectLanding(a, &.{ 1, 1, 10000 }, &.{ 1, 1, 9998 }, 0, .{ .to = 0 });
+    try expectLanding(a, &.{ 1, 1, 10000 }, &.{ 1, 1, 9998 }, 1, .{ .to = 1 });
+}
+
+test "land: BRC-150's funding first (lands in the 5,000-sat output) and paid as fee (no output reaches it)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try expectLanding(a, &.{ 5000, 1 }, &.{ 1, 5000 }, 1, .{ .burned = 1 });
+    try expectLanding(a, &.{ 5000, 1 }, &.{ 1, 4999 }, 1, .{ .burned = null });
+}
+
+test "land: the SDK's shapes: v2 purchase (output 2, also with a 0-sat filler), batch (3, 4), cancel (0), registration (0), the name onto the payout (burned)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try expectLanding(a, &.{ 10000, 1, 500 }, &.{ 9000, 1000, 1, 499 }, 1, .{ .to = 2 });
+    try expectLanding(a, &.{ 1000, 1, 500 }, &.{ 0, 1000, 1, 499 }, 1, .{ .to = 2 });
+    try expectLanding(a, &.{ 10000, 1, 1, 500 }, &.{ 7000, 1000, 2000, 1, 1, 498 }, 1, .{ .to = 3 });
+    try expectLanding(a, &.{ 10000, 1, 1, 500 }, &.{ 7000, 1000, 2000, 1, 1, 498 }, 2, .{ .to = 4 });
+    try expectLanding(a, &.{ 1, 1000 }, &.{ 1, 990 }, 0, .{ .to = 0 });
+    try expectLanding(a, &.{ 1, 500 }, &.{ 1, 490 }, 0, .{ .to = 0 });
+    try expectLanding(a, &.{ 1, 5000 }, &.{ 1000, 1, 3998 }, 0, .{ .burned = 0 });
+}
+
+test "land: edges: a 0-sat output at the position is passed over; no outputs; a missing value before vin; values after vin and of vin never read; i128 sums; vin out of range" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try expectLanding(a, &.{ 1, 500 }, &.{ 0, 1, 499 }, 0, .{ .to = 1 });
+    try expectLanding(a, &.{1}, &.{}, 0, .{ .burned = null });
+    try expectLanding(a, &.{ null, 1 }, &.{ 1, 1 }, 1, .{ .missing = 0 });
+    try expectLanding(a, &.{ 1, null }, &.{ 1, 50 }, 0, .{ .to = 0 });
+    try expectLanding(a, &.{ 5, null }, &.{ 5, 1 }, 1, .{ .to = 1 });
+    try expectLanding(a, &.{ max, max, 1 }, &.{ max, max, 1 }, 2, .{ .to = 2 });
+    const t = try valued(a, 1, &.{1});
+    try testing.expectError(error.NoSuchInput, ordinal.land(t, 3, Values{ .v = &.{1} }));
+}
+
+test "land: every mainnet fixture mint's mine (input 0) lands on output 0, no source read" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try Fixtures.load(a);
+    const ms = try mints(a, f);
+    try testing.expect(ms.len > 0);
+    for (ms) |m| try testing.expectEqualDeep(ordinal.Landing{ .to = 0 }, try ordinal.land(m, 0, NoReads{}));
+}
+
+// --- the OrdLock v2 recogniser (src/ordlock.zig) ---
+
+fn hexFile(a: Allocator, path: []const u8) ![]const u8 {
+    const io = testing.io;
+    const text = std.mem.trim(u8, try std.Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited), " \r\n\t");
+    const raw = try a.alloc(u8, text.len / 2);
+    _ = try std.fmt.hexToBytes(raw, text);
+    return raw;
+}
+
+fn push(a: Allocator, buf: *std.ArrayList(u8), data: []const u8) !void {
+    try bsvz.script.templates.pushdrop.appendMinPush(a, buf, data);
+}
+
+/// The v2 template filled: `pay` pushed at slot 436, `seller` at slot 468.
+fn listingScript(a: Allocator, seller: []const u8, pay: []const u8) ![]const u8 {
+    var o: std.ArrayList(u8) = .empty;
+    try o.appendSlice(a, ordlock.template[0..ordlock.pay_output_slot]);
+    try push(a, &o, pay);
+    try o.appendSlice(a, ordlock.template[ordlock.pay_output_slot + 1 .. ordlock.seller_slot]);
+    try push(a, &o, seller);
+    try o.appendSlice(a, ordlock.template[ordlock.seller_slot + 1 ..]);
+    return o.items;
+}
+
+const p2pkh22 = [_]u8{ 0x76, 0xa9, 0x14 } ++ @as([20]u8, @splat(0x22)) ++ [_]u8{ 0x88, 0xac };
+/// The vector's payOutput: 1,000 satoshis to P2PKH of twenty 0x22 bytes.
+const pay1000 = std.mem.toBytes(std.mem.nativeToLittle(i64, 1000)) ++ [_]u8{p2pkh22.len} ++ p2pkh22;
+
+fn expectVectorListing(l: ordlock.Listing) !void {
+    try testing.expectEqualSlices(u8, &@as([20]u8, @splat(0x11)), &l.seller);
+    try testing.expectEqual(@as(i64, 1000), l.price);
+    try testing.expectEqualSlices(u8, &p2pkh22, l.payout_script);
+    try testing.expectEqualSlices(u8, &pay1000, l.pay_output);
+}
+
+test "ordlock: the template is ordlock-v2's 472 bytes, its slots OP_0 at 436 and 468" {
+    try testing.expectEqual(@as(usize, 472), ordlock.template.len);
+    try testing.expectEqual(@as(u8, 0), ordlock.template[ordlock.pay_output_slot]);
+    try testing.expectEqual(@as(u8, 0), ordlock.template[ordlock.seller_slot]);
+    try testing.expectEqual(@as(usize, 436), ordlock.prefix.len);
+}
+
+test "ordlock: the canonical vector (ordlock-v2 v2_listing_vector.hex) reads seller, price 1000 and the payout; the template filled the same way is the vector" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const vector = try hexFile(a, "src/fixtures/ordlock/v2_listing_vector.hex");
+    try testing.expectEqual(@as(usize, 526), vector.len);
+    try expectVectorListing((try ordlock.decode(a, vector)).?);
+    try testing.expectEqualSlices(u8, vector, try listingScript(a, &@as([20]u8, @splat(0x11)), &pay1000));
+}
+
+test "ordlock: bytes before the template (an inscription envelope) and after it (MAP-style OP_RETURN data) are not looked at" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const vector = try hexFile(a, "src/fixtures/ordlock/v2_listing_vector.hex");
+    var env: std.ArrayList(u8) = .empty;
+    try env.appendSlice(a, &.{ 0x00, 0x63 }); // OP_FALSE OP_IF
+    try push(a, &env, "ord");
+    try env.append(a, 0x51); // OP_1
+    try push(a, &env, "application/op-ns");
+    try env.append(a, 0x00); // OP_0
+    try push(a, &env, "shr");
+    try env.append(a, 0x68); // OP_ENDIF
+    try expectVectorListing((try ordlock.decode(a, try std.mem.concat(a, u8, &.{ env.items, vector }))).?);
+    const map = [_]u8{ 0x6a, 0x04, 'm', 'a', 'p', '!' };
+    try expectVectorListing((try ordlock.decode(a, try std.mem.concat(a, u8, &.{ env.items, vector, &map }))).?);
+}
+
+test "ordlock: near-misses are not listings: a v1 listing's shape, the template cut short, a 19- or 21-byte seller, a payout that is no output, a non-push at a slot, a template byte changed, a P2PKH" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const vector = try hexFile(a, "src/fixtures/ordlock/v2_listing_vector.hex");
+    const seller = @as([20]u8, @splat(0x11));
+
+    // v1: the sCrypt OrdLock prefix, then the seller and payout pushes (zig-templates src/ordlock.zig:23-28).
+    var v1: std.ArrayList(u8) = .empty;
+    const v1_hex = "2097dfd76851bf465e8f715593b217714858bbe9570ff3bd5e33840a34e20ff0262102ba79df5f8ae7604a9830f03c7933028186aede0675a16f025dc4f8be8eec0382201008ce7480da41702918d1ec8e6849ba32b4d65b1e40dc669c31a1e6306b266c0000";
+    var v1_prefix: [v1_hex.len / 2]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&v1_prefix, v1_hex);
+    try v1.appendSlice(a, &v1_prefix);
+    try push(a, &v1, &seller);
+    try push(a, &v1, &pay1000);
+    try testing.expect((try ordlock.decode(a, v1.items)) == null);
+
+    try testing.expect((try ordlock.decode(a, vector[0..500])) == null);
+    try testing.expect((try ordlock.decode(a, vector[0 .. vector.len - 1])) == null);
+    try testing.expect((try ordlock.decode(a, ordlock.prefix)) == null);
+
+    try testing.expect((try ordlock.decode(a, try listingScript(a, seller[0..19], &pay1000))) == null);
+    try testing.expect((try ordlock.decode(a, try listingScript(a, &(seller ++ [_]u8{0x11}), &pay1000))) == null);
+    try testing.expect((try ordlock.decode(a, try listingScript(a, &seller, pay1000[0..12]))) == null);
+    try testing.expect((try ordlock.decode(a, try listingScript(a, &seller, pay1000[0..7]))) == null);
+
+    var nonpush = try a.dupe(u8, vector);
+    nonpush[ordlock.pay_output_slot] = 0x76; // OP_DUP where the payout push stands
+    try testing.expect((try ordlock.decode(a, nonpush)) == null);
+
+    var changed = try a.dupe(u8, vector);
+    changed[vector.len - 2] = 0xad; // OP_CHECKSIGVERIFY for the final OP_CHECKSIG
+    try testing.expect((try ordlock.decode(a, changed)) == null);
+
+    try testing.expect((try ordlock.decode(a, &p2pkh22)) == null);
+}
+
+// --- the published profile (src/bind.zig) ---
+
+const ProtoWallet = bsvz.wallet.proto_wallet.ProtoWallet;
+const ec = bsvz.primitives.ec;
+
+/// The name coin a bind is made by spending (txid internal order).
+const coin: bind.Outpoint = .{ .txid = @splat(0xab), .vout = 2 };
+
+fn keyOf(byte: u8) !ec.PrivateKey {
+    var k: [32]u8 = @splat(0);
+    k[31] = byte;
+    k[0] = 0x42;
+    return ec.PrivateKey.fromBytes(k);
+}
+
+fn profileBytes(a: Allocator, entries: []const cbor.Entry) ![]const u8 {
+    return cbor.encode(a, .{ .map = entries });
+}
+
+/// What a bind is made of: the owner's key, the coin its keyID names, its key/value fields, and
+/// what to break.
+const Make = struct {
+    owner: u8 = 7,
+    /// The coin the lock key is derived for (the signature always uses `coin`).
+    lock_coin: bind.Outpoint = coin,
+    fields: []const []const u8,
+    /// Sign these bytes instead of the fields.
+    sign_other: bool = false,
+};
+
+/// A bind script as 1sat-sdk `registerOpns` makes it: lock = the owner's child under [0,"onesat"],
+/// keyID of the coin, counterparty anyone, for self; the signature over the fields, the same
+/// derivation; PushDrop lock-before.
+fn makeBind(a: Allocator, m: Make) ![]const u8 {
+    const w_ = ProtoWallet.init(try keyOf(m.owner));
+    const lock_pub = try w_.getPublicKey(a, .{ .protocol = bind.protocol, .key_id = try bind.keyId(a, m.lock_coin), .counterparty = .{ .type_ = .anyone }, .for_self = true });
+    const data = if (m.sign_other) "something else" else try std.mem.concat(a, u8, m.fields);
+    const sig = try w_.createSignature(a, .{ .protocol = bind.protocol, .key_id = try bind.keyId(a, coin), .counterparty = .{ .type_ = .anyone }, .data = data });
+    const all = try std.mem.concat(a, []const u8, &.{ m.fields, &.{try a.dupe(u8, sig.asSlice())} });
+    return bsvz.script.templates.pushdrop.encodeLockBefore(a, &lock_pub.toCompressedSec1(), all);
+}
+
+fn identityOf(owner: u8) ![33]u8 {
+    return (try (try keyOf(owner)).publicKey()).toCompressedSec1();
+}
+
+fn stdFields(a: Allocator, profile: []const u8) ![]const []const u8 {
+    const id = try a.dupe(u8, &try identityOf(7));
+    return a.dupe([]const u8, &.{ "identity", id, "profile", profile });
+}
+
+test "bind: the keyID is opns:<txid display hex>_<vout>" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var t: [32]u8 = undefined;
+    for (&t, 0..) |*b, i| b.* = @intCast(i);
+    const k = try bind.keyId(a, .{ .txid = t, .vout = 5 });
+    try testing.expectEqualStrings("opns:1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100_5", k);
+}
+
+test "bind: a valid bind reads its identity and profile; without a profile; an unknown pair skipped" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const avatar = @as([36]u8, @splat(0x5a));
+    const prof = try profileBytes(a, &.{
+        .{ .key = "domain", .value = cbor.string("example.com") },
+        .{ .key = "name", .value = cbor.string("Shr") },
+        .{ .key = "avatar", .value = .{ .bytes = &avatar } },
+        .{ .key = "other", .value = cbor.int(1) },
+    });
+    const b = (try bind.read(a, try makeBind(a, .{ .fields = try stdFields(a, prof) }), coin)).?;
+    try testing.expectEqualSlices(u8, &try identityOf(7), &b.identity);
+    try testing.expectEqualStrings("example.com", b.profile.?.domain);
+    try testing.expectEqualStrings("Shr", b.profile.?.name.?);
+    try testing.expectEqualSlices(u8, &avatar, &b.profile.?.avatar.?);
+
+    const id = try a.dupe(u8, &try identityOf(7));
+    const only = (try bind.read(a, try makeBind(a, .{ .fields = &.{ "identity", id } }), coin)).?;
+    try testing.expect(only.profile == null);
+
+    const extra = (try bind.read(a, try makeBind(a, .{ .fields = &.{ "note", "hello", "identity", id, "profile", prof } }), coin)).?;
+    try testing.expectEqualStrings("example.com", extra.profile.?.domain);
+}
+
+test "bind: no bind when the lock key is not the identity's child for this coin, or is read for another coin" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const prof = try profileBytes(a, &.{.{ .key = "domain", .value = cbor.string("example.com") }});
+    const fields = try stdFields(a, prof);
+    // The lock derived for another coin.
+    try testing.expect((try bind.read(a, try makeBind(a, .{ .fields = fields, .lock_coin = .{ .txid = coin.txid, .vout = 3 } }), coin)) == null);
+    // Made by another key than the identity named.
+    try testing.expect((try bind.read(a, try makeBind(a, .{ .fields = fields, .owner = 9 }), coin)) == null);
+    // A valid bind read as made by spending another coin.
+    try testing.expect((try bind.read(a, try makeBind(a, .{ .fields = fields }), .{ .txid = coin.txid, .vout = 0 })) == null);
+}
+
+test "bind: no bind for a bad signature, a dangling key, a second identity, an identity that is no key, fewer than three fields" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const prof = try profileBytes(a, &.{.{ .key = "domain", .value = cbor.string("example.com") }});
+    const id = try a.dupe(u8, &try identityOf(7));
+    try testing.expect((try bind.read(a, try makeBind(a, .{ .fields = try stdFields(a, prof), .sign_other = true }), coin)) == null);
+    try testing.expect((try bind.read(a, try makeBind(a, .{ .fields = &.{ "identity", id, "profile" } }), coin)) == null);
+    try testing.expect((try bind.read(a, try makeBind(a, .{ .fields = &.{ "identity", id, "identity", id } }), coin)) == null);
+    var not_key = try a.dupe(u8, id);
+    not_key[0] = 0x04;
+    try testing.expect((try bind.read(a, try makeBind(a, .{ .fields = &.{ "identity", not_key } }), coin)) == null);
+    try testing.expect((try bind.read(a, try makeBind(a, .{ .fields = &.{"identity"} }), coin)) == null);
+    try testing.expect((try bind.read(a, &p2pkh22, coin)) == null);
+}
+
+test "bind: no bind for a malformed profile: not dag-cbor, not a map, no domain, an empty domain, a name that is no text, an avatar not 36 bytes, two profiles" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bad = [_][]const u8{
+        "not cbor",
+        try cbor.encode(a, .{ .array = &.{cbor.string("example.com")} }),
+        try profileBytes(a, &.{.{ .key = "name", .value = cbor.string("Shr") }}),
+        try profileBytes(a, &.{.{ .key = "domain", .value = cbor.string("") }}),
+        try profileBytes(a, &.{ .{ .key = "domain", .value = cbor.string("example.com") }, .{ .key = "name", .value = cbor.int(1) } }),
+        try profileBytes(a, &.{ .{ .key = "domain", .value = cbor.string("example.com") }, .{ .key = "avatar", .value = .{ .bytes = "short" } } }),
+    };
+    for (bad) |p| try testing.expect((try bind.read(a, try makeBind(a, .{ .fields = try stdFields(a, p) }), coin)) == null);
+    const good = try profileBytes(a, &.{.{ .key = "domain", .value = cbor.string("example.com") }});
+    const id = try a.dupe(u8, &try identityOf(7));
+    try testing.expect((try bind.read(a, try makeBind(a, .{ .fields = &.{ "identity", id, "profile", good, "profile", good } }), coin)) == null);
+}
+
+test "bind: an inscription after the drops reads as NO bind with bsvz as pinned (its PushDrop decoder refuses bytes after the drops; ts-sdk and go-sdk stop at the first drop): flips to a bind when the pin takes that fix" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const prof = try profileBytes(a, &.{.{ .key = "domain", .value = cbor.string("example.com") }});
+    const plain = try makeBind(a, .{ .fields = try stdFields(a, prof) });
+    try testing.expect((try bind.read(a, plain, coin)) != null);
+    var env: std.ArrayList(u8) = .empty;
+    try env.appendSlice(a, &.{ 0x00, 0x63 });
+    try push(a, &env, "ord");
+    try env.append(a, 0x51);
+    try push(a, &env, "text/plain");
+    try env.append(a, 0x00);
+    try push(a, &env, "hi");
+    try env.append(a, 0x68);
+    const inscribed = try std.mem.concat(a, u8, &.{ plain, env.items });
+    try testing.expect((try bind.read(a, inscribed, coin)) == null);
 }
