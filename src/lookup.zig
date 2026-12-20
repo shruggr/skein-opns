@@ -38,9 +38,9 @@
 //!                                    prefix's bytes (empty for the root); else none
 //!   {type: "listed", before?, limit?} the live listings (admitted, no live spender in the topic),
 //!                                    newest first (by the version of the listed fact naming the
-//!                                    output), each with context the name; `before`
-//!                                    ({tick, i}) the version of the last row seen, `limit` the most rows
-//!                                    (none given: all)
+//!                                    output), each with context dag-cbor {name, version: {tick, i}}
+//!                                    (that listed fact's version); `before` ({tick, i}) the version of
+//!                                    the last row seen, `limit` the most rows (none given: all)
 //! A name that is empty or has a character outside the covenant's `[-0-9a-z]` is answered as none.
 const std = @import("std");
 const cbor = @import("cbor");
@@ -364,7 +364,15 @@ fn listed(a: Allocator, svc: *Service, query: Value) !lookup.Answer {
     std.mem.sort(Listed, got.items, {}, newerFirst);
     const n = if (limit) |l| @min(l, got.items.len) else got.items.len;
     const outs = try a.alloc(lookup.Output, n);
-    for (got.items[0..n], outs) |x, *o| o.* = .{ .txid = x.at.txid, .vout = x.at.vout, .context = x.name };
+    for (got.items[0..n], outs) |x, *o| {
+        var v = cbor.MapBuilder.init(a);
+        try v.put("tick", cbor.int(x.version.tick));
+        try v.put("i", cbor.int(x.version.i));
+        var m = cbor.MapBuilder.init(a);
+        try m.put("name", cbor.string(x.name));
+        try m.put("version", v.value());
+        o.* = .{ .txid = x.at.txid, .vout = x.at.vout, .context = try cbor.encode(a, m.value()) };
+    }
     return .{ .output_list = outs };
 }
 
@@ -404,8 +412,8 @@ pub fn documentation(_: Allocator, _: []const u8) anyerror![]const u8 {
     \\  (output 0 or 1), its context the prefix (empty for the root); else none.
     \\- `{"type": "listed", "before"?: {"tick", "i"}, "limit"?: <n>}`: the live listings (an OrdLock
     \\  v2 output a name landed in, not yet spent: purchased or cancelled), newest first, each with
-    \\  context the name;
-    \\  `before` the version of the last row seen, `limit` the most rows (none given: all).
+    \\  context dag-cbor `{name, version: {tick, i}}` (the version of the listed fact it came from);
+    \\  `before` the last row's version (the next page), `limit` the most rows (none given: all).
     \\
     \\A name that is empty or has a character outside `-`, `0-9`, `a-z` is answered as none.
     ;

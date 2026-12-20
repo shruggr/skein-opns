@@ -1237,12 +1237,22 @@ fn askListed(k: *Kernel, before: ?[2]i64, limit: ?i64) ![]const Got {
     return got;
 }
 
+/// A listed row's context: dag-cbor {name, version: {tick, i}}.
+fn listedContext(a: Allocator, g: Got) !struct { name: []const u8, version: [2]i64 } {
+    const v = try cbor.decode(a, g.context.?);
+    try testing.expectEqual(@as(usize, 2), v.map.len);
+    const ver = v.get("version").?;
+    return .{ .name = Value.str(v.get("name")).?, .version = .{ @intCast(Value.intOf(ver.get("tick")).?), @intCast(Value.intOf(ver.get("i")).?) } };
+}
+
 fn expectListed(got: []const Got, want: []const struct { Out, []const u8 }) !void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
     try testing.expectEqual(want.len, got.len);
     for (want, got) |x, g| {
         try testing.expectEqualSlices(u8, &x[0].txid, &g.txid);
         try testing.expectEqual(x[0].vout, g.vout);
-        try testing.expectEqualStrings(x[1], g.context.?);
+        try testing.expectEqualStrings(x[1], (try listedContext(arena.allocator(), g)).name);
     }
 }
 
@@ -1252,7 +1262,7 @@ fn listedVersion(k: *Kernel, name: []const u8) ![2]i64 {
     return .{ r.tick, r.i };
 }
 
-test "lookup: listings: a name landing on an OrdLock v2 output states opns/listed/<name>; listed answers the live ones (unspent in the topic) newest first, context the name; bought, burned or cancelled (spent): left out, nothing written; a purchase rolled back: live again; listed again: the newest; before and limit page" {
+test "lookup: listings: a name landing on an OrdLock v2 output states opns/listed/<name>; listed answers the live ones (unspent in the topic) newest first, context {name, version}; bought, burned or cancelled (spent): left out, nothing written; a purchase rolled back: live again; listed again: the newest; before and limit page" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1298,6 +1308,38 @@ test "lookup: listings: a name landing on an OrdLock v2 output states opns/liste
     const relist = try mkv(a, &.{outAt(cancel, 0)}, &.{.{ .script = vector, .sats = 1 }}, 135);
     _ = try play(&k, relist);
     try expectListed(try askListed(&k, null, null), &.{ .{ outAt(relist, 0), "s" }, .{ outAt(listings[3], 0), "shr" }, .{ outAt(listings[1], 0), "j" } });
+}
+
+test "lookup: listed pages with only what its answers give: three listings, two at a time, the next page `before` the last row's version from its context" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try Fixtures.load(a);
+    var k: Kernel = .{ .a = a };
+    try playAll(&k, try treeRaws(a, f));
+    const vector = try hexFile(a, "src/fixtures/ordlock/v2_listing_vector.hex");
+    var listings: [3][]const u8 = undefined;
+    for ([_][]const u8{ "935e2a47", "2b00ff12", "29ad92e0" }, &listings, 0..) |p, *l, i| {
+        l.* = try mkv(a, &.{originOf(f, p)}, &.{.{ .script = vector, .sats = 1 }}, @intCast(140 + i));
+        _ = try play(&k, l.*);
+    }
+    var seen: std.ArrayList([]const u8) = .empty;
+    var cursor: ?[2]i64 = null;
+    var pages: usize = 0;
+    while (true) {
+        const page = try askListed(&k, cursor, 2);
+        if (page.len == 0) break;
+        pages += 1;
+        try testing.expect(page.len <= 2);
+        for (page) |g| try seen.append(a, (try listedContext(a, g)).name);
+        cursor = (try listedContext(a, page[page.len - 1])).version;
+    }
+    try testing.expectEqual(@as(usize, 2), pages);
+    try testing.expectEqual(@as(usize, 3), seen.items.len);
+    for ([_][]const u8{ "sh", "j", "s" }, seen.items) |want, got| try testing.expectEqualStrings(want, got);
+    // The context's version is the listed fact's own.
+    const first = (try askListed(&k, null, 1))[0];
+    try testing.expectEqual(try listedVersion(&k, "sh"), (try listedContext(a, first)).version);
 }
 
 // --- the ordinal landing (src/ordinal.zig) ---

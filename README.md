@@ -50,8 +50,9 @@ programs with the overlay as `<app>.<program>`:
     longest standing prefix (index 0 or 1), its context the prefix; otherwise none;
   - `{type: "listed", before?, limit?}`: the live listings (a listing output in the topic with no
     live spender there: a purchase or a cancel spends it), newest first (by the version of the
-    `opns/listed` fact naming it), each with context the name; `before`
-    (`{tick, i}`) the version of the last row seen, `limit` the most rows (none given: all).
+    `opns/listed` fact naming it), each with context dag-cbor `{name, version: {tick, i}}` (that
+    fact's version); `before` (`{tick, i}`) the last row's version, for the next page; `limit` the
+    most rows (none given: all).
 
   The overlay adds each output's BEEF.
 - `src/bind.zig`: the published profile (PushDrop bind) reader and its check, for the registration
