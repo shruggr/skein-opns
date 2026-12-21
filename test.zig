@@ -974,7 +974,7 @@ test "query: not a map, an unknown type, a name not a string, a listed query's b
     }
 }
 
-test "manifest: the app opns, its programs topic, lookup and page at bin/*.wasm, one read row /opns for the page, no types, no services" {
+test "manifest: the app opns, its programs topic, lookup and page at bin/*.wasm, two read rows (/opns for the page, /opns/output/ for the outpoint route), no types, no services" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -988,7 +988,7 @@ test "manifest: the app opns, its programs topic, lookup and page at bin/*.wasm,
     try testing.expectEqualStrings("bin/lookup.wasm", ps.get("lookup").?.string);
     try testing.expectEqualStrings("bin/page.wasm", ps.get("page").?.string);
     const rs = j.object.get("routes").?.array.items;
-    try testing.expectEqual(@as(usize, 1), rs.len);
+    try testing.expectEqual(@as(usize, 2), rs.len);
     const r = rs[0].object;
     try testing.expectEqualStrings("read", r.get("kind").?.string);
     try testing.expectEqualStrings("/opns", r.get("path").?.string);
@@ -996,6 +996,14 @@ test "manifest: the app opns, its programs topic, lookup and page at bin/*.wasm,
     try testing.expectEqualStrings("anyone", r.get("role").?.string);
     try testing.expectEqualStrings("opns.page.get", r.get("handler").?.string);
     try testing.expectEqualStrings("www", r.get("root").?.string);
+    const o = rs[1].object;
+    try testing.expectEqual(@as(usize, 5), o.count());
+    try testing.expectEqualStrings("read", o.get("kind").?.string);
+    try testing.expectEqualStrings(opns_lookup.output_path, o.get("path").?.string);
+    try testing.expectEqualStrings("/opns/output/", o.get("path").?.string);
+    try testing.expect(o.get("prefix").?.bool);
+    try testing.expectEqualStrings("anyone", o.get("role").?.string);
+    try testing.expectEqualStrings("opns.page.output", o.get("handler").?.string);
     try testing.expect(j.object.get("types") == null);
     try testing.expect(j.object.get("services") == null);
 }
@@ -1410,6 +1418,121 @@ test "lookup: listed pages with only what its answers give: three listings, two 
     // The context's version is the listed fact's own.
     const first = (try askListed(&k, null, 1))[0];
     try testing.expectEqual(try listedVersion(&k, "sh"), (try listedContext(a, first)).version);
+}
+
+// --- the outpoint route (src/lookup.zig `outputAnswer`, the page program's read `output`) ---
+
+const Answered = struct { status: i128, type: []const u8, body: []const u8 };
+
+/// `GET <path>` answered by the outpoint route over the kernel's facts, as the page's read `output`.
+fn getOutput(k: *Kernel, path: []const u8) !Answered {
+    const req: sk.Request = .{ .method = "GET", .path = path, .query = "", .headers = &.{}, .body = "", .sender = null, .passed = &.{} };
+    const ans = try opns_lookup.outputAnswer(k, req);
+    try testing.expectEqual(@as(usize, 3), ans.map.len);
+    return .{ .status = Value.intOf(ans.get("status")).?, .type = Value.str(ans.get("type")).?, .body = Value.bytesOf(ans.get("body")).? };
+}
+
+fn outputPath(a: Allocator, o: Out) ![]const u8 {
+    return std.fmt.allocPrint(a, "/opns/output/{s}.{d}", .{ &hexOf(o.txid), o.vout });
+}
+
+/// The route answers 200, exactly {"name":<name>,"origin":"<origin hex>.<vout>"}, application/json.
+fn expectNamed(k: *Kernel, o: Out, name: []const u8, origin: Out) !void {
+    const got = try getOutput(k, try outputPath(k.a, o));
+    try testing.expectEqual(@as(i128, 200), got.status);
+    try testing.expectEqualStrings("application/json", got.type);
+    try testing.expectEqualStrings(try std.fmt.allocPrint(k.a, "{{\"name\":\"{s}\",\"origin\":\"{s}.{d}\"}}", .{ name, &hexOf(origin.txid), origin.vout }), got.body);
+}
+
+/// The route answers 404, exactly {"status":"error","message":"no name at <what the path asked>"}.
+fn expectNoName(k: *Kernel, path: []const u8) !void {
+    const got = try getOutput(k, path);
+    try testing.expectEqual(@as(i128, 404), got.status);
+    try testing.expectEqualStrings("application/json", got.type);
+    const asked = if (std.mem.startsWith(u8, path, "/opns/output/")) path["/opns/output/".len..] else path;
+    try testing.expectEqualStrings(try std.fmt.allocPrint(k.a, "{{\"status\":\"error\",\"message\":\"no name at {s}\"}}", .{asked}), got.body);
+}
+
+test "route: GET /opns/output/<outpoint>: an origin and a landing answer {name, origin}; still after the name moved on and after it was burned; a rolled-back landing, a funding output, a mine, malformed paths: 404; upper-case hex is found" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try Fixtures.load(a);
+    var k: Kernel = .{ .a = a };
+    // Before anything is admitted: no name anywhere.
+    try expectNoName(&k, try outputPath(a, originOf(f, "935e2a47")));
+    try playAll(&k, try treeRaws(a, f));
+    const s = originOf(f, "935e2a47");
+    // Every minted origin: its own name, itself the origin.
+    for ([_][2][]const u8{ .{ "s", "935e2a47" }, .{ "j", "2b00ff12" }, .{ "sh", "29ad92e0" }, .{ "shr", "2b17a6c5" }, .{ "a", "2320c9d7" }, .{ "sc", "613a8a5d" } }) |x| {
+        try expectNamed(&k, originOf(f, x[1]), x[0], originOf(f, x[1]));
+    }
+    // A landing: the same name and origin.
+    const t1 = try mkv(a, &.{s}, &.{.{ .script = "\x51", .sats = 1 }}, 161);
+    const t2 = try mkv(a, &.{outAt(t1, 0)}, &.{ .{ .script = "\x52", .sats = 0 }, .{ .script = "\x51", .sats = 1 } }, 162);
+    try playAll(&k, &.{t1});
+    try expectNamed(&k, outAt(t1, 0), "s", s);
+    // Moved on: the outpoints it left still answer, the new one too.
+    try playAll(&k, &.{t2});
+    try expectNamed(&k, s, "s", s);
+    try expectNamed(&k, outAt(t1, 0), "s", s);
+    try expectNamed(&k, outAt(t2, 1), "s", s);
+    // The move rolled back: its landing 404, the others still answer.
+    try rollback(&k, t2);
+    try expectNoName(&k, try outputPath(a, outAt(t2, 1)));
+    try expectNamed(&k, outAt(t1, 0), "s", s);
+    // Restored: it answers again.
+    try restore(&k, t2);
+    try expectNamed(&k, outAt(t2, 1), "s", s);
+    // Burned (paid as fee): the outpoint it was last in still answers.
+    const burn = try mkv(a, &.{outAt(t2, 1)}, &.{}, 163);
+    try testing.expect((try play(&k, burn)).took);
+    try expectNone(try ask(&k, "name", "s"));
+    try expectNamed(&k, outAt(t2, 1), "s", s);
+    try expectNamed(&k, s, "s", s);
+    // No name: a funding output, a mine (a mint's output 0 and 1), the genesis output, an output of t2
+    // the name never landed on.
+    try expectNoName(&k, try outputPath(a, .{ .txid = txidOf(f, "0be75a1c"), .vout = 0 }));
+    try expectNoName(&k, try outputPath(a, .{ .txid = s.txid, .vout = 0 }));
+    try expectNoName(&k, try outputPath(a, .{ .txid = s.txid, .vout = 1 }));
+    try expectNoName(&k, try outputPath(a, .{ .txid = contract.genesis_txid, .vout = 0 }));
+    try expectNoName(&k, try outputPath(a, outAt(t2, 0)));
+    // Malformed: 63 hex, 65 hex, no dot, no vout, a vout that is no number, one past u32, a trailing
+    // slash, not hex, nothing after the prefix, another path.
+    const h = hexOf(s.txid);
+    for ([_][]const u8{
+        try std.fmt.allocPrint(a, "/opns/output/{s}.2", .{h[0..63]}),
+        try std.fmt.allocPrint(a, "/opns/output/{s}0.2", .{&h}),
+        try std.fmt.allocPrint(a, "/opns/output/{s}2", .{&h}),
+        try std.fmt.allocPrint(a, "/opns/output/{s}.", .{&h}),
+        try std.fmt.allocPrint(a, "/opns/output/{s}.two", .{&h}),
+        try std.fmt.allocPrint(a, "/opns/output/{s}.4294967296", .{&h}),
+        try std.fmt.allocPrint(a, "/opns/output/{s}.2/", .{&h}),
+        try std.fmt.allocPrint(a, "/opns/output/{s}x.2", .{h[0..63]}),
+        "/opns/output/",
+        try std.fmt.allocPrint(a, "/opns/name/{s}.2", .{&h}),
+    }) |p| try expectNoName(&k, p);
+    // Upper-case hex: the same outpoint.
+    var upper = h;
+    _ = std.ascii.upperString(&upper, &h);
+    const got = try getOutput(&k, try std.fmt.allocPrint(a, "/opns/output/{s}.2", .{&upper}));
+    try testing.expectEqual(@as(i128, 200), got.status);
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{{\"name\":\"s\",\"origin\":\"{s}.2\"}}", .{&h}), got.body);
+}
+
+test "route: the root of an origin's transaction rolled back (the mint): its origin 404, restored: answered again" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try Fixtures.load(a);
+    var k: Kernel = .{ .a = a };
+    try playAll(&k, try treeRaws(a, f));
+    const shr = originOf(f, "2b17a6c5");
+    try expectNamed(&k, shr, "shr", shr);
+    try rollback(&k, f.get("2b17a6c5"));
+    try expectNoName(&k, try outputPath(a, shr));
+    try restore(&k, f.get("2b17a6c5"));
+    try expectNamed(&k, shr, "shr", shr);
 }
 
 // --- the ordinal landing (src/ordinal.zig) ---

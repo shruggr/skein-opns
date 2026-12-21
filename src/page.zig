@@ -1,6 +1,12 @@
 //! page: the 1sat.name page as the opns app's third program (skein next). A program of the step model
-//! (`sk.program`) with one read, `get`, the handler of the read rows that serve the page:
-//! `fn (r: *sk.Read, req: sk.Request)`, the request's fields and the row that matched (`r.row`). It
+//! (`sk.program`) with two reads, `fn (r: *sk.Read, req: sk.Request)`, the request's fields and the
+//! row that matched (`r.row`):
+//!
+//!   output  the outpoint route `GET /opns/output/<txid hex>.<vout>` (the app's row {kind: "read",
+//!           path: "/opns/output/", prefix: true, role: "anyone", handler: "opns.page.output"}):
+//!           `{"name", "origin"}` from the lookup's fact `opns/output/<outpoint>`, or 404; the work is
+//!           lookup.zig's `outputAnswer`, beside the facts it reads
+//!   get     the handler of the read rows that serve the page. It
 //! answers the file from the app's own install, the directory at the path `opns/app`, with the SDK's
 //! `files.serve` under the row's `root` (`www`), read by path through the read's context, as the
 //! read's answer `{status, type, headers, body}`. The pattern of 1sat-accounts' `src/main.zig`, without
@@ -22,6 +28,7 @@ const std = @import("std");
 const cbor = @import("cbor");
 const sk = @import("sk");
 const files = @import("files");
+const opns_lookup = @import("lookup.zig");
 
 const Value = cbor.Value;
 
@@ -29,7 +36,12 @@ const Value = cbor.Value;
 pub const INSTALL = "opns/app";
 
 pub fn main() u8 {
-    return sk.program(.{ .functions = .{ .get = get } });
+    return sk.program(.{ .functions = .{ .get = get, .output = output } });
+}
+
+/// The read: the outpoint route's answer (lookup.zig `outputAnswer`).
+fn output(r: *sk.Read, req: sk.Request) anyerror!Value {
+    return opns_lookup.outputAnswer(r, req);
 }
 
 /// The read: the file from the app's install.

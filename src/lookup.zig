@@ -45,6 +45,12 @@
 //!                                    (that listed fact's version); `before` ({tick, i}) the version of
 //!                                    the last row seen, `limit` the most rows (none given: all)
 //! A name that is empty or has a character outside the covenant's `[-0-9a-z]` is answered as none.
+//!
+//! Also served, by the page program's read `output` (`outputAnswer`; the row `GET
+//! /opns/output/<txid hex>.<vout>`, role anyone): 200 `{"name", "origin": "<txid hex>.<vout>"}` from
+//! that outpoint's `opns/output` while the outpoint's own transaction counts, for an outpoint the name
+//! has left too (the fact is never removed); 404 `{"status": "error", "message": "no name at
+//! <outpoint>"}`: no fact, the transaction's admit rolled back, or a path that names no outpoint.
 const std = @import("std");
 const cbor = @import("cbor");
 const sk = @import("sk");
@@ -411,6 +417,53 @@ pub fn answer(a: Allocator, svc: *Service, query: Value) anyerror!lookup.Answer 
     return none;
 }
 
+// ---------------------------------------------------------------- the outpoint route
+
+/// The read row's path, a prefix: `GET /opns/output/<txid hex>.<vout>` (etc/app.json).
+pub const output_path = "/" ++ APP ++ "/output/";
+
+/// `<64 hex>.<u32>` (the txid in display order, either case) as an outpoint, or null.
+pub fn parseOutpoint(text: []const u8) ?Outpoint {
+    if (text.len < 66 or text[64] != '.') return null;
+    const txid = hdr.fromHex(text[0..64]) catch return null;
+    const vout = std.fmt.parseInt(u32, text[65..], 10) catch return null;
+    return .{ .txid = txid, .vout = vout };
+}
+
+/// A read's answer `{status, type: application/json, body}`, the body `value` as JSON.
+fn jsonAnswer(a: Allocator, status: u16, value: anytype) !Value {
+    var out: std.Io.Writer.Allocating = .init(a);
+    try std.json.Stringify.value(value, .{}, &out.writer);
+    var m = cbor.MapBuilder.init(a);
+    try m.put("status", cbor.int(status));
+    try m.put("type", cbor.string("application/json"));
+    try m.put("body", .{ .bytes = out.written() });
+    return m.value();
+}
+
+/// The outpoint route's answer (the page program's read `output`), through a read's context `cx`
+/// (`a`, and `facts` as the kernel answers it): for `<txid hex>.<vout>` after `/opns/output/`, 200
+/// `{"name", "origin": "<txid hex>.<vout>"}` from that outpoint's `opns/output` while the outpoint's
+/// own transaction counts (the rule every read here uses), also once the name has left it (the fact
+/// is never removed); 404 `{"status": "error", "message": "no name at <outpoint>"}` for no fact, a
+/// rolled-back admit, or a path that names no outpoint. It writes nothing.
+pub fn outputAnswer(cx: anytype, req: sk.Request) !Value {
+    const a = cx.a;
+    const asked = if (std.mem.startsWith(u8, req.path, output_path)) req.path[output_path.len..] else req.path;
+    const missing = .{ .status = "error", .message = try std.fmt.allocPrint(a, "no name at {s}", .{asked}) };
+    if (!std.mem.startsWith(u8, req.path, output_path)) return jsonAnswer(a, 404, missing);
+    const at = parseOutpoint(asked) orelse return jsonAnswer(a, 404, missing);
+    var q = cbor.MapBuilder.init(a);
+    try q.put("name", cbor.string(try outputName(a, at)));
+    try q.put("latest", .{ .bool = true });
+    const rows = try cx.facts(q.value());
+    if (rows != .array or rows.array.len == 0) return jsonAnswer(a, 404, missing);
+    const fact = (try outputOf(rows.array[rows.array.len - 1].get("record"))) orelse return jsonAnswer(a, 404, missing);
+    if ((try topic.admitOf(cx, a, TOPIC, at.txid)) == null) return jsonAnswer(a, 404, missing);
+    const origin = try std.fmt.allocPrint(a, "{s}.{d}", .{ &hdr.toHex(fact.origin.txid), fact.origin.vout });
+    return jsonAnswer(a, 200, .{ .name = fact.name, .origin = origin });
+}
+
 pub fn metadata(_: Allocator, _: []const u8) anyerror!lookup.Metadata {
     return .{ .name = "OpNS", .short_description = "OpNS: where a name is now, which names are listed, and which mine to mine a name from", .version = "0.4.0" };
 }
@@ -432,6 +485,10 @@ pub fn documentation(_: Allocator, _: []const u8) anyerror![]const u8 {
     \\  `before` the last row's version (the next page), `limit` the most rows (none given: all).
     \\
     \\A name that is empty or has a character outside `-`, `0-9`, `a-z` is answered as none.
+    \\
+    \\Also served by the app (not a BRC-24 query): `GET /opns/output/<txid hex>.<vout>` answers 200
+    \\`{"name", "origin": "<txid hex>.<vout>"}` for an outpoint a name is or was in (its transaction
+    \\admitted and not rolled back), else 404.
     ;
 }
 

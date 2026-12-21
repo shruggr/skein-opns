@@ -57,7 +57,17 @@ programs with the overlay as `<app>.<program>`:
     most rows (none given: all).
 
   The overlay adds each output's BEEF.
-- **`page`** (`src/page.zig`). The 1sat.name page: a read serving the files of the app's install under
+
+  And one read of the app's own, `GET /opns/output/<txid hex>.<vout>` (the page program's read
+  `output`, role anyone): 200 `{"name", "origin": "<txid hex>.<vout>"}` from that outpoint's
+  `opns/output` while its transaction is admitted in the topic (not rolled back). An outpoint the name
+  has LEFT (spent, the name moved on or burned) still answers: the fact is never removed. 404
+  `{"status": "error", "message": "no name at <outpoint>"}` for an outpoint no name was in (a
+  funding output, a mine, a burner's output), a rolled-back landing, or a path that names no
+  outpoint. CORS is the host's (every answer of its front carries it).
+- **`page`** (`src/page.zig`). Two reads: `output`, the outpoint route above (row `{kind: read, path:
+  /opns/output/, prefix: true, role: anyone, handler: opns.page.output}`; the work is
+  `lookup.zig`'s `outputAnswer`), and `get`, the 1sat.name page: a read serving the files of the app's install under
   `www` with skein-sdk's `files.serve` (index, ETag, 301 for a directory without its `/`, 404; no
   fallback). The app's row is `{kind: read, path: /opns, prefix: true, role: anyone, handler:
   opns.page.get, root: www}`; the image puts the page at the instance's root with the same row at `/`.
