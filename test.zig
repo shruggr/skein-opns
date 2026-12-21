@@ -750,14 +750,14 @@ test "metadata and documentation of both programs through the contracts" {
     try arg.put("topic", cbor.string(TOPIC));
     const md = try topic.handle(&k, opns_topic, "metadata", arg.value());
     try testing.expectEqualStrings("OpNS", Value.str(md.get("name")).?);
-    try testing.expectEqualStrings("0.4.0", Value.str(md.get("version")).?);
+    try testing.expectEqualStrings("0.5.0", Value.str(md.get("version")).?);
     const doc = try topic.handle(&k, opns_topic, "documentation", arg.value());
     try testing.expect(std.mem.indexOf(u8, Value.str(doc.get("documentation")).?, "tm_opns") != null);
     var sarg = cbor.MapBuilder.init(a);
     try sarg.put("service", cbor.string(SERVICE));
     const lmd = try lookup.handle(&k, opns_lookup, "metadata", sarg.value());
     try testing.expectEqualStrings("OpNS", Value.str(lmd.get("name")).?);
-    try testing.expectEqualStrings("0.4.0", Value.str(lmd.get("version")).?);
+    try testing.expectEqualStrings("0.5.0", Value.str(lmd.get("version")).?);
     const ldoc = try lookup.handle(&k, opns_lookup, "documentation", sarg.value());
     try testing.expect(std.mem.indexOf(u8, Value.str(ldoc.get("documentation")).?, "ls_opns") != null);
 }
@@ -981,7 +981,7 @@ test "manifest: the app opns, its programs topic, lookup and page at bin/*.wasm,
     const j = try std.json.parseFromSliceLeaky(std.json.Value, a, @embedFile("etc/app.json"), .{});
     try testing.expectEqualStrings("app", j.object.get("kind").?.string);
     try testing.expectEqualStrings("opns", j.object.get("name").?.string);
-    try testing.expectEqualStrings("0.4.0", j.object.get("version").?.string);
+    try testing.expectEqualStrings("0.5.0", j.object.get("version").?.string);
     const ps = j.object.get("programs").?.object;
     try testing.expectEqual(@as(usize, 3), ps.count());
     try testing.expectEqualStrings("bin/topic.wasm", ps.get("topic").?.string);

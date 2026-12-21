@@ -502,7 +502,7 @@ pub fn outputAnswer(cx: anytype, req: sk.Request) !Value {
 }
 
 pub fn metadata(_: Allocator, _: []const u8) anyerror!lookup.Metadata {
-    return .{ .name = "OpNS", .short_description = "OpNS: where a name is now, which names are listed, and which mine to mine a name from", .version = "0.4.0" };
+    return .{ .name = "OpNS", .short_description = "OpNS: where a name is now, which names are listed, and which mine to mine a name from", .version = "0.5.0" };
 }
 
 pub fn documentation(_: Allocator, _: []const u8) anyerror![]const u8 {
