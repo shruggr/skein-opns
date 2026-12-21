@@ -1,6 +1,8 @@
 //! The published profile of an OpNS name (the "bind"), read and CHECKED from a locking script: the
-//! 1sat-sdk head format only (`docs/protocols/opns-paymail-bind.md`, key/value PushDrop fields). The
-//! earlier positional bind is not read (the spec: "verifiers treat it as no bind").
+//! key/value PushDrop fields (`docs/protocols/opns-paymail-bind.md`) under the name derivation
+//! `[1, "opns name"]`, key ID the spent outpoint, counterparty `anyone`, and nothing else. Every
+//! earlier layout is no bind: the positional bind (the spec: "verifiers treat it as no bind") and the
+//! key/value bind under `[0, "onesat"]` with key ID `opns:<txid>_<vout>`.
 //!
 //!   <lock pubkey> OP_CHECKSIG
 //!   "identity" <33-byte identity pubkey>
@@ -20,9 +22,10 @@
 //! 3. Exactly one `identity`: 33 bytes, first byte 0x02 or 0x03. At most one `profile`: dag-cbor, a
 //!    map, `domain` a non-empty text, `name` a text when present, `avatar` 36 bytes when present,
 //!    other members ignored. Other keys are skipped.
-//! 4. keyID `opns:<txid>_<vout>` of the name coin spent to make this output (the caller supplies it:
-//!    the coin the name's satoshi came from; the reference verifier assumes `tx.inputs[0]`).
-//! 5. The lock pubkey equals the identity's child under protocol `[0, "onesat"]`, that keyID,
+//! 4. keyID `<txid>.<vout>` (display hex) of the name coin spent to make this output (the caller
+//!    supplies it: the coin the name's satoshi came from; the reference verifier assumes
+//!    `tx.inputs[0]`).
+//! 5. The lock pubkey equals the identity's child under protocol `[1, "opns name"]`, that keyID,
 //!    counterparty `anyone` (bsvz `ProtoWallet.anyone().getPublicKey`, counterparty = the identity,
 //!    for_self false), and the signature verifies over the concatenation of every field before it
 //!    with the same derivation (`ProtoWallet.anyone().verifySignature`).
@@ -42,8 +45,8 @@ const ProtoWallet = bsvz.wallet.proto_wallet.ProtoWallet;
 const ec = bsvz.primitives.ec;
 const Value = cbor.Value;
 
-/// The protocol of the lock key and the field signature (1sat-sdk `P1SAT_PROTOCOL`).
-pub const protocol: bsvz.primitives.key_deriver.Protocol = .{ .security_level = 0, .name = "onesat" };
+/// The protocol of the lock key and the field signature (1sat-sdk `OPNS_NAME_PROTOCOL`).
+pub const protocol: bsvz.primitives.key_deriver.Protocol = .{ .security_level = 1, .name = "opns name" };
 pub const identity_field = "identity";
 pub const profile_field = "profile";
 
@@ -62,11 +65,11 @@ pub const Bind = struct {
     profile: ?Profile = null,
 };
 
-/// The keyID: `opns:<txid display hex>_<vout>` (1sat-sdk `opnsRegisterKeyId`).
+/// The keyID: the spent outpoint, `<txid display hex>.<vout>` (the wallet's outpoint form).
 pub fn keyId(a: std.mem.Allocator, coin: Outpoint) ![]u8 {
     var display = coin.txid;
     std.mem.reverse(u8, &display);
-    return std.fmt.allocPrint(a, "opns:{s}_{d}", .{ &std.fmt.bytesToHex(display, .lower), coin.vout });
+    return std.fmt.allocPrint(a, "{s}.{d}", .{ &std.fmt.bytesToHex(display, .lower), coin.vout });
 }
 
 /// The checked bind `script` holds, made by spending the name coin `coin`, or null: no bind.

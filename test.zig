@@ -1914,16 +1914,21 @@ const Make = struct {
     fields: []const []const u8,
     /// Sign these bytes instead of the fields.
     sign_other: bool = false,
+    /// Another derivation for both the lock and the signature (an earlier layout); null: the bind's.
+    layout: ?struct { protocol: bsvz.primitives.key_deriver.Protocol, key_id: []const u8 } = null,
 };
 
-/// A bind script as 1sat-sdk `registerOpns` makes it: lock = the owner's child under [0,"onesat"],
-/// keyID of the coin, counterparty anyone, for self; the signature over the fields, the same
-/// derivation; PushDrop lock-before.
+/// A bind script as 1sat-sdk `registerOpns` makes it: lock = the owner's child under
+/// [1,"opns name"], keyID the coin's outpoint, counterparty anyone, for self; the signature over the
+/// fields, the same derivation; PushDrop lock-before.
 fn makeBind(a: Allocator, m: Make) ![]const u8 {
     const w_ = ProtoWallet.init(try keyOf(m.owner));
-    const lock_pub = try w_.getPublicKey(a, .{ .protocol = bind.protocol, .key_id = try bind.keyId(a, m.lock_coin), .counterparty = .{ .type_ = .anyone }, .for_self = true });
+    const protocol = if (m.layout) |l| l.protocol else bind.protocol;
+    const lock_key_id = if (m.layout) |l| l.key_id else try bind.keyId(a, m.lock_coin);
+    const sig_key_id = if (m.layout) |l| l.key_id else try bind.keyId(a, coin);
+    const lock_pub = try w_.getPublicKey(a, .{ .protocol = protocol, .key_id = lock_key_id, .counterparty = .{ .type_ = .anyone }, .for_self = true });
     const data = if (m.sign_other) "something else" else try std.mem.concat(a, u8, m.fields);
-    const sig = try w_.createSignature(a, .{ .protocol = bind.protocol, .key_id = try bind.keyId(a, coin), .counterparty = .{ .type_ = .anyone }, .data = data });
+    const sig = try w_.createSignature(a, .{ .protocol = protocol, .key_id = sig_key_id, .counterparty = .{ .type_ = .anyone }, .data = data });
     const all = try std.mem.concat(a, []const u8, &.{ m.fields, &.{try a.dupe(u8, sig.asSlice())} });
     return bsvz.script.templates.pushdrop.encodeLockBefore(a, &lock_pub.toCompressedSec1(), all);
 }
@@ -1937,14 +1942,30 @@ fn stdFields(a: Allocator, profile: []const u8) ![]const []const u8 {
     return a.dupe([]const u8, &.{ "identity", id, "profile", profile });
 }
 
-test "bind: the keyID is opns:<txid display hex>_<vout>" {
+test "bind: the keyID is <txid display hex>.<vout>; the protocol [1, \"opns name\"]" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var t: [32]u8 = undefined;
     for (&t, 0..) |*b, i| b.* = @intCast(i);
     const k = try bind.keyId(a, .{ .txid = t, .vout = 5 });
-    try testing.expectEqualStrings("opns:1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100_5", k);
+    try testing.expectEqualStrings("1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100.5", k);
+    try testing.expectEqual(@as(u8, 1), bind.protocol.security_level);
+    try testing.expectEqualStrings("opns name", bind.protocol.name);
+}
+
+test "bind: the earlier key/value layout, [0, \"onesat\"] with keyID opns:<txid>_<vout>, well made in that layout, is no bind" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const prof = try profileBytes(a, &.{.{ .key = "domain", .value = cbor.string("example.com") }});
+    var display = coin.txid;
+    std.mem.reverse(u8, &display);
+    const old_id = try std.fmt.allocPrint(a, "opns:{s}_{d}", .{ &std.fmt.bytesToHex(display, .lower), coin.vout });
+    const old = try makeBind(a, .{ .fields = try stdFields(a, prof), .layout = .{ .protocol = .{ .security_level = 0, .name = "onesat" }, .key_id = old_id } });
+    try testing.expect((try bind.read(a, old, coin)) == null);
+    // The same fields under the bind's own derivation: a bind.
+    try testing.expect((try bind.read(a, try makeBind(a, .{ .fields = try stdFields(a, prof) }), coin)) != null);
 }
 
 test "bind: a valid bind reads its identity and profile; without a profile; an unknown pair skipped" {
