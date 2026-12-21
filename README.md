@@ -29,11 +29,13 @@ programs with the overlay as `<app>.<program>`:
   transaction again with them carried raw in its BEEF. The covenant and its proof of work are checked
   by the chain app's check `chain.beef`. The topic states no facts.
 - **`lookup`** (`ls_opns`, `src/lookup.zig`). It states its own facts, each `{txid: 32 bytes (internal
-  order), vout}`; `<txid hex>` is display order:
+  order), vout}` (`opns/output` adds `name`); `<txid hex>` is display order:
   - `opns/name/<name>`: the name's origin (the mint's output 2), stated once;
   - `opns/origin/<txid hex>.<vout>`: for an origin, the outpoint the name is in, one version per
     landing (the origin itself first);
-  - `opns/output/<txid hex>.<vout>`: for each outpoint a name is in, its origin;
+  - `opns/output/<txid hex>.<vout>`: for each outpoint a name is in, its origin and the name,
+    `{txid, vout, name: text}` (at a mint the minted name; at a transfer carried forward from the
+    spent outpoint's own fact);
   - `opns/listed/<name>`: an outpoint the name landed in whose script is an OrdLock v2 listing
     (`src/ordlock.zig`); nothing is stated when a listing ends (it is live while unspent in the topic);
   - `opns/mine/<prefix>`: the mine's outpoint as it stands now (`opns/mine` for the root).

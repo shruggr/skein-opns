@@ -1,15 +1,18 @@
 //! ls_opns: the OpNS lookup service, the program `lookup` of the app `opns` (root registers it with
 //! the overlay as `opns.lookup`), on skein-overlay's module `lookup`. Its facts are its own app's,
 //! under `opns` (a callee states under its own name), each `{txid: bytes(32) internal byte order,
-//! vout}`:
+//! vout}` (`opns/output` adds `name`):
 //!
 //!   opns/name/<name>               the name's ORIGIN: output 2 of the mint that made it, stated once
 //!                                  when that mint is admitted; <name> is output 1's domain (by position)
 //!   opns/origin/<txid hex>.<vout>  for an origin: the outpoint the name is in, one version per landing
 //!                                  (the origin itself the first); the newest counting one is where the
 //!                                  name is now
-//!   opns/output/<txid hex>.<vout>  for an outpoint a name is in (an origin, every landing): its origin;
-//!                                  read when that outpoint is spent, to know whose name moved
+//!   opns/output/<txid hex>.<vout>  for an outpoint a name is in (an origin, every landing): its origin
+//!                                  and the name, `{txid, vout, name: text}`; the name is the mint's
+//!                                  child at a mint, carried forward from the spent outpoint's own fact
+//!                                  at a transfer; read when that outpoint is spent, to know whose name
+//!                                  moved
 //!   opns/listed/<name>             an outpoint the name landed in whose script is an OrdLock v2 listing
 //!                                  (ordlock.zig); nothing is stated when a listing ends: a listing is
 //!                                  live exactly while its output is unspent in the topic (it is spent
@@ -25,7 +28,7 @@
 //! live admit fact, stated before the lookups are called) and the one reading tm_opns judges with
 //! (rule.zig): a mint (it retained a coin) makes mines at outputs 0 and 1 and a name at output 2; any
 //! other admitted output is where a spent name coin's satoshi landed (`ordinal.land`), and that coin's
-//! `opns/output` names the origin. A version counts while the overlay's admit fact of the transaction
+//! `opns/output` names the origin and the name. A version counts while the overlay's admit fact of the transaction
 //! it names is live (the latest `overlay/admit/tm_opns/<txid>` stated and not the zero hash). A name's
 //! current output is BURNED when it has a live spender in the topic (`overlay/spent/tm_opns/<outpoint>`
 //! names a transaction whose admit is live) and no newer counting outpoint.
@@ -129,6 +132,27 @@ fn put(a: Allocator, svc: *Service, name: []const u8, o: Outpoint) !void {
     try svc.state(m.value());
 }
 
+/// `opns/output/<at>` = `{txid, vout, name}`: the origin and the name.
+fn putOutput(a: Allocator, svc: *Service, at: Outpoint, origin: Outpoint, name: []const u8) !void {
+    var m = cbor.MapBuilder.init(a);
+    try m.put("event", cbor.string(try outputName(a, at)));
+    try m.put("txid", .{ .bytes = try a.dupe(u8, &origin.txid) });
+    try m.put("vout", cbor.int(origin.vout));
+    try m.put("name", cbor.string(name));
+    try svc.state(m.value());
+}
+
+/// What `opns/output` states: the origin and the name.
+pub const OutputFact = struct { origin: Outpoint, name: []const u8 };
+
+/// A `{txid, vout, name}` record, or null (none, or the zero hash). error.BadFacts: another shape
+/// (`name` missing or not text, as `outpointOf` for `txid` / `vout`).
+pub fn outputOf(r: ?Value) !?OutputFact {
+    const origin = (try outpointOf(r)) orelse return null;
+    const name = Value.str(r.?.get("name")) orelse return error.BadFacts;
+    return .{ .origin = origin, .name = name };
+}
+
 /// A `{txid, vout}` record, or null (none, or the zero hash). error.BadFacts: another shape.
 fn outpointOf(r: ?Value) !?Outpoint {
     const x = r orelse return null;
@@ -164,29 +188,21 @@ fn callFor(a: Allocator, svc: *Service, ev: lookup.Admitted, previous: []const u
     };
 }
 
-/// The name whose origin is `origin`: output 1's domain of the mint that made it (by position, from
-/// the instance's `chain/tx` of the mint), or null.
-fn nameOfOrigin(a: Allocator, svc: *Service, origin: Outpoint) !?[]const u8 {
-    const t = (try topic.followed(svc, a, origin.txid)) orelse return null;
-    const m = contract.mint(t.outputs) orelse return null;
-    return m.child;
-}
-
-/// The name of `origin` is now in output `ev.vout`: the origin's new version, the outpoint's origin,
-/// and the listing when the output's script is an OrdLock v2 listing.
-fn enter(a: Allocator, svc: *Service, ev: lookup.Admitted, origin: Outpoint, name: ?[]const u8) !void {
+/// The name `name` of `origin` is now in output `ev.vout`: the origin's new version, the outpoint's
+/// origin and name, and the listing when the output's script is an OrdLock v2 listing.
+fn enter(a: Allocator, svc: *Service, ev: lookup.Admitted, origin: Outpoint, name: []const u8) !void {
     const at: Outpoint = .{ .txid = ev.txid, .vout = ev.vout };
     try put(a, svc, try originName(a, origin), at);
-    try put(a, svc, try outputName(a, at), origin);
-    const n = name orelse return;
+    try putOutput(a, svc, at, origin, name);
     if (ev.vout >= ev.tx.outputs.len) return;
-    if ((try ordlock.decode(a, ev.tx.outputs[ev.vout].locking_script.bytes)) != null) try put(a, svc, try listedName(a, n), at);
+    if ((try ordlock.decode(a, ev.tx.outputs[ev.vout].locking_script.bytes)) != null) try put(a, svc, try listedName(a, name), at);
 }
 
 /// An output tm_opns admitted. The genesis's output 0: the root mine. Of a mint (its admit fact
 /// retains a coin): output 0 or 1 a mine, output 2 a new name (output 1's domain) and its origin.
 /// Any other: where a spent name coin landed (the coin among those the topic removed whose count lands
-/// here); its `opns/output` names the origin. Outputs of a mint that do not decode as the tree's state
+/// here); its `opns/output` names the origin and the name, carried forward. Outputs of a mint that do
+/// not decode as the tree's state
 /// nothing; the call does not fail.
 fn admitted(a: Allocator, svc: *Service, ev: lookup.Admitted) anyerror!void {
     if (!eql(u8, ev.topic, TOPIC)) return;
@@ -221,8 +237,8 @@ fn admitted(a: Allocator, svc: *Service, ev: lookup.Admitted) anyerror!void {
         };
         if (to != ev.vout) continue;
         const p = ev.tx.inputs[i].previous_outpoint;
-        const origin = (try outpointOf(try svc.latest(try outputName(a, .{ .txid = p.txid.bytes, .vout = p.index })))) orelse return;
-        return enter(a, svc, ev, origin, try nameOfOrigin(a, svc, origin));
+        const from = (try outputOf(try svc.latest(try outputName(a, .{ .txid = p.txid.bytes, .vout = p.index })))) orelse return;
+        return enter(a, svc, ev, from.origin, from.name);
     }
 }
 

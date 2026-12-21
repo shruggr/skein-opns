@@ -295,6 +295,14 @@ const Kernel = struct {
         return n;
     }
 
+    /// Every row of `name` removed: a fact the instance does not hold.
+    fn drop(k: *Kernel, name: []const u8) void {
+        var i: usize = 0;
+        while (i < k.rows.items.len) {
+            if (eql(u8, k.rows.items[i].name, name)) _ = k.rows.orderedRemove(i) else i += 1;
+        }
+    }
+
     /// The rows stated under `prefix`, counted (how many facts a step added there).
     fn under(k: *Kernel, prefix: []const u8) usize {
         var n: usize = 0;
@@ -783,6 +791,13 @@ test "the tree from genesis: the connected lineage in order, each taken; per min
     const r = k.latest("opns/name/shr").?;
     try testing.expectEqual(@as(usize, 2), r.record.map.len);
     try testing.expectEqualSlices(u8, &txidOf(f, "2b17a6c5"), Value.bytesOf(r.record.get("txid")).?);
+    // opns/output adds the name, the minted child, as text: {txid, vout, name}.
+    for ([_][2][]const u8{ .{ "s", "935e2a47" }, .{ "j", "2b00ff12" }, .{ "sh", "29ad92e0" }, .{ "shr", "2b17a6c5" }, .{ "a", "2320c9d7" }, .{ "sc", "613a8a5d" } }) |x| {
+        try testing.expectEqualStrings(x[0], try nameAt(&k, originOf(f, x[1])));
+    }
+    const o = k.latest(try std.fmt.allocPrint(a, "opns/output/{s}.2", .{&hexOf(txidOf(f, "2b17a6c5"))})).?;
+    try testing.expectEqual(@as(usize, 3), o.record.map.len);
+    try testing.expectEqualStrings("shr", Value.str(o.record.get("name")).?);
 }
 
 test "read name: each minted name answers its output 2 with no context; an unminted name, an empty name, a name outside [-0-9a-z] answer an empty list" {
@@ -1023,6 +1038,12 @@ fn originAt(k: *Kernel, o: Out) !Out {
     return .{ .txid = t[0..32].*, .vout = @intCast(Value.intOf(r.record.get("vout")).?) };
 }
 
+/// The latest `opns/output/<outpoint>`: the name the outpoint names.
+fn nameAt(k: *Kernel, o: Out) ![]const u8 {
+    const r = k.latest(try std.fmt.allocPrint(k.a, "opns/output/{s}.{d}", .{ &hexOf(o.txid), o.vout })).?;
+    return Value.str(r.record.get("name")).?;
+}
+
 test "topic + lookup: a name followed from its mint: moved to output 0 (the name first), then to output 2 behind a funding input carried raw in the BEEF; each landing admitted, the coin removed, not retained; opns/origin one version per landing, opns/output per outpoint, opns/name once; name answers the newest, mine the origin" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -1045,12 +1066,36 @@ test "topic + lookup: a name followed from its mint: moved to output 0 (the name
     try testing.expectEqualSlices(u32, &.{}, x2.retained);
     try testing.expectEqualSlices(u32, &.{1}, x2.removed);
     try expectOuts(&.{ s, outAt(t1, 0), outAt(t2, 2) }, try landings(&k, s));
-    for ([_]Out{ s, outAt(t1, 0), outAt(t2, 2) }) |o| try expectOuts(&.{s}, &.{try originAt(&k, o)});
+    for ([_]Out{ s, outAt(t1, 0), outAt(t2, 2) }) |o| {
+        try expectOuts(&.{s}, &.{try originAt(&k, o)});
+        try testing.expectEqualStrings("s", try nameAt(&k, o));
+    }
     try testing.expectEqual(@as(usize, 1), k.versions("opns/name/s"));
     try expectOne(try ask(&k, "name", "s"), outAt(t2, 2).txid, 2, null);
     try expectOne(try ask(&k, "mine", "s"), s.txid, 2, null);
     // The other names are where they were.
     try expectOne(try ask(&k, "name", "shr"), txidOf(f, "2b17a6c5"), 2, null);
+}
+
+test "lookup: an opns/output without a text name, read at a transfer of that outpoint: BadFacts (no fallback to the mint's chain/tx)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try Fixtures.load(a);
+    for ([_]?Value{ null, cbor.int(1) }) |bad| {
+        var k: Kernel = .{ .a = a };
+        try playAll(&k, try treeRaws(a, f));
+        const s = originOf(f, "935e2a47");
+        // The origin's opns/output stated again without its name (null), or with a name that is no text.
+        var m = cbor.MapBuilder.init(a);
+        try m.put("event", cbor.string(try std.fmt.allocPrint(a, "opns/output/{s}.2", .{&hexOf(s.txid)})));
+        try m.put("txid", .{ .bytes = &s.txid });
+        try m.put("vout", cbor.int(2));
+        if (bad) |x| try m.put("name", x);
+        _ = try k.state(m.value());
+        const t1 = try mkv(a, &.{s}, &.{.{ .script = "\x51", .sats = 1 }}, 151);
+        try testing.expectError(error.BadFacts, play(&k, t1));
+    }
 }
 
 test "topic + lookup: burns: into the payout (a larger output), all paid as fee: nothing admitted, the coin removed; name answers none, mine the origin; the burner rolled back: the name answers its last output again" {
@@ -1284,6 +1329,13 @@ test "lookup: listings: a name landing on an OrdLock v2 output states opns/liste
     var k: Kernel = .{ .a = a };
     try playAll(&k, try treeRaws(a, f));
     try expectListed(try askListed(&k, null, null), &.{});
+    // Each listing's name is carried from the spent coin's opns/output: the mints' chain/tx are not
+    // read at a transfer (dropped here, the names still stated).
+    for ([_][]const u8{ "935e2a47", "2b00ff12", "29ad92e0", "2b17a6c5" }) |p| {
+        const n = try std.fmt.allocPrint(a, "chain/tx/{s}", .{&hexOf(txidOf(f, p))});
+        try testing.expectEqual(@as(usize, 1), k.versions(n));
+        k.drop(n);
+    }
     const vector = try hexFile(a, "src/fixtures/ordlock/v2_listing_vector.hex");
     var listings: [4][]const u8 = undefined;
     for ([_][]const u8{ "935e2a47", "2b00ff12", "29ad92e0", "2b17a6c5" }, &listings, 0..) |p, *l, i| {
@@ -1291,6 +1343,10 @@ test "lookup: listings: a name landing on an OrdLock v2 output states opns/liste
         try testing.expectEqualSlices(u32, &.{0}, (try play(&k, l.*)).outputs);
     }
     try testing.expectEqual(@as(usize, 4), k.under("opns/listed/"));
+    for ([_][]const u8{ "s", "j", "sh", "shr" }, listings) |name, l| {
+        try testing.expectEqual(@as(usize, 1), k.versions(try std.fmt.allocPrint(a, "opns/listed/{s}", .{name})));
+        try testing.expectEqualStrings(name, try nameAt(&k, outAt(l, 0)));
+    }
     // The name query answers the listing output itself, no context.
     try expectOne(try ask(&k, "name", "sh"), outAt(listings[2], 0).txid, 0, null);
     try expectListed(try askListed(&k, null, null), &.{ .{ outAt(listings[3], 0), "shr" }, .{ outAt(listings[2], 0), "sh" }, .{ outAt(listings[1], 0), "j" }, .{ outAt(listings[0], 0), "s" } });
