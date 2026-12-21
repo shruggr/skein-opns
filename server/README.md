@@ -53,7 +53,9 @@ against a stand-in chaintracks service and a stand-in Arcade (skein's `gohost/te
 assembled, both instances claimed, the instance created, the creator root (a second claim and another
 key's registration refused), the topic and the lookup registered; the mainnet genesis and the first mint
 (this repository's `src/fixtures/opns`, their parents proven by test blocks the follower takes) admitted,
-the mint broadcast, both reads answered; a restart and the reads again; the facts counted in the home.
+the mint broadcast, the lookup's reads answered (name, mine, the bulk spender), the outpoint route
+`GET /opns/output/<outpoint>` answered (the origin's `{name, origin}`, a mine's 404); a restart and the
+reads again; the facts counted in the home.
 It needs `SKEIN_OVERLAY_DIR` (a skein-overlay folder; unset: skipped), and this repository's
 `zig-out/dist/opns` (`zig build dist`). The chain app is `SKEIN_CHAIN_DIR` when set, else skein's
 committed copy.

@@ -13,8 +13,9 @@ package main
 // this repository's fixtures, each proven by a regtest block whose header only the binary's follower
 // hands the host; the genesis admitted (output 0); the first mint (935e2a47) submitted unproven, its
 // covenant run by the chain's check against its two proven parents, admitted (outputs 0, 1, 2, the mine
-// retained) and broadcast; both reads answered through /overlay/lookup; the page (a stand-in www)
-// served at the instance's root. A stop and a start on the same
+// retained) and broadcast; the reads answered through /overlay/lookup (name, mine, the bulk spender);
+// the outpoint route GET /opns/output/<outpoint>; the page (a stand-in www) served at the instance's
+// root. A stop and a start on the same
 // home (no -network), the reads again. After the stop, the home is opened here: the facts counted.
 //
 // Variables (unset: SKIPPED naming it; set but unusable: FAILED):
@@ -274,9 +275,11 @@ func submit(t *testing.T, addr string, beef []byte) (int, string) {
 }
 
 // reads: the page at the instance's root (the image's row, opns.page.get over apps/opns/www): the index,
-// an asset, a missing file 404; the topic listed; both reads through /overlay/lookup (BRC-24): the name
+// an asset, a missing file 404; the topic listed; the reads through /overlay/lookup (BRC-24): the name
 // s at the mint's output 2; an unminted name's mine (sx: the mine s, output 1, context "s"; b: the root,
-// output 0, context empty); the minted name's own output for a mine read.
+// output 0, context empty); the minted name's own output for a mine read; the spender of the name's
+// origin (none: unspent here). The outpoint route (the app's row /opns/output/, opns.page.output, which
+// wins over the root row): the origin answers {name, origin}; the mint's output 0 (a mine) 404.
 func reads(t *testing.T, addr string) {
 	t.Helper()
 	for _, p := range []struct{ path, typ, body string }{
@@ -311,6 +314,30 @@ func reads(t *testing.T, addr string) {
 		req.Header.Set("content-type", "application/json")
 		if st, body := do(t, req); st != 200 || !strings.Contains(body, `"type":"output-list"`) || !strings.Contains(body, q.want) {
 			t.Fatalf("lookup %s: %d %s", q.query, st, body)
+		}
+	}
+	spender := `{"type":"spender","outpoints":["` + mintTxid + `.2"]}`
+	sreq, _ := http.NewRequest("POST", "http://"+addr+"/@"+instance+"/overlay/lookup", strings.NewReader(`{"service":"ls_opns","query":`+spender+`}`))
+	sreq.Header.Set("content-type", "application/json")
+	if st, body := do(t, sreq); st != 200 || body != `{"type":"output-list","outputs":[]}` {
+		t.Fatalf("lookup %s: %d %s", spender, st, body)
+	}
+	for _, o := range []struct {
+		vout   int
+		status int
+		body   string
+	}{
+		{2, 200, `{"name":"s","origin":"` + mintTxid + `.2"}`},
+		{0, 404, `{"status":"error","message":"no name at ` + mintTxid + `.0"}`},
+	} {
+		resp, err := http.Get(fmt.Sprintf("http://%s/@%s/opns/output/%s.%d", addr, instance, mintTxid, o.vout))
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != o.status || resp.Header.Get("content-type") != "application/json" || string(b) != o.body {
+			t.Fatalf("GET /opns/output/%s.%d: %d %q %s", mintTxid, o.vout, resp.StatusCode, resp.Header.Get("content-type"), b)
 		}
 	}
 }
