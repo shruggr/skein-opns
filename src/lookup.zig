@@ -44,6 +44,14 @@
 //!                                    output), each with context dag-cbor {name, version: {tick, i}}
 //!                                    (that listed fact's version); `before` ({tick, i}) the version of
 //!                                    the last row seen, `limit` the most rows (none given: all)
+//!   {type: "spender", outpoints: ["<txid hex>.<vout>", …]}
+//!                                    one output per asked outpoint that has a counting spender in the
+//!                                    topic (its latest `overlay/spent` names a transaction whose admit
+//!                                    is live, and its `chain/tx` is held), in the order asked: the
+//!                                    spender at the index of its INPUT that spends that outpoint, no
+//!                                    context; the caller matches an output by the BEEF's last
+//!                                    transaction's `inputs[outputIndex]`; `outpoints` missing or not a
+//!                                    list, or an element not text `<64 hex>.<u32>`: BadQuery
 //! A name that is empty or has a character outside the covenant's `[-0-9a-z]` is answered as none.
 //!
 //! Also served, by the page program's read `output` (`outputAnswer`; the row `GET
@@ -304,19 +312,24 @@ pub fn current(a: Allocator, svc: *Service, name: []const u8) !?Outpoint {
     return if (try newest(a, svc, name)) |f| f.at else null;
 }
 
-/// Whether the outpoint has a live spender in tm_opns: its latest spent fact names a transaction
-/// whose admit is live.
-fn spentLive(a: Allocator, svc: *Service, at: Outpoint) !bool {
+/// The outpoint's live spender in tm_opns: the transaction its latest spent fact names, when that
+/// transaction's admit is live; null otherwise (no spent fact, the zero hash, the spender rolled back).
+fn spender(a: Allocator, svc: *Service, at: Outpoint) !?[32]u8 {
     var q = cbor.MapBuilder.init(a);
     try q.put("name", cbor.string(try spentName(a, at)));
     try q.put("latest", .{ .bool = true });
     const rows = try svc.facts(q.value());
-    if (rows != .array or rows.array.len == 0) return false;
+    if (rows != .array or rows.array.len == 0) return null;
     const row = rows.array[rows.array.len - 1];
-    const id = sk.Id.fromValue(row.get("id")) orelse return false;
-    if (id.isZero()) return false;
-    const by = c.store.bitcoinHash(Value.cidOf(row.get("id")) orelse return false) orelse return false;
-    return counts(a, svc, by);
+    const id = sk.Id.fromValue(row.get("id")) orelse return null;
+    if (id.isZero()) return null;
+    const by = c.store.bitcoinHash(Value.cidOf(row.get("id")) orelse return null) orelse return null;
+    return if (try counts(a, svc, by)) by else null;
+}
+
+/// Whether the outpoint has a live spender in tm_opns.
+fn spentLive(a: Allocator, svc: *Service, at: Outpoint) !bool {
+    return (try spender(a, svc, at)) != null;
 }
 
 /// Where the name of `origin` is now: the newest counting version of `opns/origin/<origin>`, or null
@@ -398,10 +411,34 @@ fn listed(a: Allocator, svc: *Service, query: Value) !lookup.Answer {
     return .{ .output_list = outs };
 }
 
+/// `{type: "spender", outpoints: ["<txid hex>.<vout>", …]}`: one output per asked outpoint that has
+/// a counting spender (`spender`) whose transaction the instance holds (`chain/tx`), in the order
+/// asked: the spender at the index of its INPUT that spends that outpoint, no context. The caller
+/// matches an output to its outpoint by the BEEF's last transaction (the spender) and its
+/// `inputs[outputIndex]`. error.BadQuery: `outpoints` missing or not a list, or an element not text
+/// `<64 hex>.<u32>`.
+fn spenderAnswer(a: Allocator, svc: *Service, query: Value) !lookup.Answer {
+    const list = query.get("outpoints") orelse return error.BadQuery;
+    if (list != .array) return error.BadQuery;
+    const asked = try a.alloc(Outpoint, list.array.len);
+    for (list.array, asked) |x, *o| o.* = parseOutpoint(Value.str(x) orelse return error.BadQuery) orelse return error.BadQuery;
+    var outs: std.ArrayList(lookup.Output) = .empty;
+    for (asked) |at| {
+        const by = (try spender(a, svc, at)) orelse continue;
+        const t = (try topic.followed(svc, a, by)) orelse continue;
+        const i = for (t.inputs, 0..) |in, j| {
+            if (eql(u8, &in.previous_outpoint.txid.bytes, &at.txid) and in.previous_outpoint.index == at.vout) break j;
+        } else return error.BadFacts; // the spent fact names a transaction that does not spend it
+        try outs.append(a, .{ .txid = by, .vout = @intCast(i) });
+    }
+    return .{ .output_list = outs.items };
+}
+
 pub fn answer(a: Allocator, svc: *Service, query: Value) anyerror!lookup.Answer {
     if (query != .map) return error.BadQuery;
     const typ = Value.str(query.get("type")) orelse return error.BadQuery;
     if (eql(u8, typ, "listed")) return listed(a, svc, query);
+    if (eql(u8, typ, "spender")) return spenderAnswer(a, svc, query);
     const name = Value.str(query.get("name")) orelse return error.BadQuery;
     const is_name = eql(u8, typ, "name");
     if (!is_name and !eql(u8, typ, "mine")) return error.BadQuery;
@@ -483,6 +520,12 @@ pub fn documentation(_: Allocator, _: []const u8) anyerror![]const u8 {
     \\  v2 output a name landed in, not yet spent: purchased or cancelled), newest first, each with
     \\  context dag-cbor `{name, version: {tick, i}}` (the version of the listed fact it came from);
     \\  `before` the last row's version (the next page), `limit` the most rows (none given: all).
+    \\- `{"type": "spender", "outpoints": ["<txid hex>.<vout>", ...]}`: for each asked outpoint
+    \\  that a transaction admitted in the topic spends, in the order asked, that spending
+    \\  transaction, `outputIndex` the index of its INPUT that spends the outpoint (no context; for an
+    \\  OrdLock v2 purchase it is also the seller's payout output). Match an output to the outpoint
+    \\  asked by its BEEF's last transaction (the spender): its `inputs[outputIndex]` is that
+    \\  outpoint. An unspent outpoint (or one whose spender was rolled back) has no output.
     \\
     \\A name that is empty or has a character outside `-`, `0-9`, `a-z` is answered as none.
     \\

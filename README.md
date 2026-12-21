@@ -54,7 +54,16 @@ programs with the overlay as `<app>.<program>`:
     live spender there: a purchase or a cancel spends it), newest first (by the version of the
     `opns/listed` fact naming it), each with context dag-cbor `{name, version: {tick, i}}` (that
     fact's version); `before` (`{tick, i}`) the last row's version, for the next page; `limit` the
-    most rows (none given: all).
+    most rows (none given: all);
+  - `{type: "spender", outpoints: ["<txid hex>.<vout>", …]}`: one output per asked outpoint that a
+    counting transaction of the topic spends (its `overlay/spent/tm_opns/<outpoint>` names a
+    transaction whose admit is live, and the instance holds its `chain/tx`), in the order asked: that
+    spender, `outputIndex` the index of its INPUT spending the outpoint, no context (for an OrdLock v2
+    purchase also the seller's payout output). The caller matches an output to its outpoint by the
+    BEEF's last transaction (the spender): its `inputs[outputIndex]` is the outpoint. An unspent
+    outpoint, or one whose spender was rolled back, has no output; any topic coin is answered, not
+    only listings. `outpoints` missing or not a list, or an element not text `<64 hex>.<u32>`:
+    BadQuery. For a site's one bulk look at a user's listings (purchase or cancel).
 
   The overlay adds each output's BEEF.
 

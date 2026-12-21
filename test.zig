@@ -1420,6 +1420,150 @@ test "lookup: listed pages with only what its answers give: three listings, two 
     try testing.expectEqual(try listedVersion(&k, "sh"), (try listedContext(a, first)).version);
 }
 
+/// `lookup {service, query: {type: "spender", outpoints}}`, each outpoint as `<txid hex>.<vout>`: the
+/// output-list's outputs.
+fn askSpender(k: *Kernel, outpoints: []const Out) ![]const Got {
+    const a = k.a;
+    const xs = try a.alloc(Value, outpoints.len);
+    for (outpoints, xs) |o, *x| x.* = cbor.string(try std.fmt.allocPrint(a, "{s}.{d}", .{ &hexOf(o.txid), o.vout }));
+    var q = cbor.MapBuilder.init(a);
+    try q.put("type", cbor.string("spender"));
+    try q.put("outpoints", .{ .array = xs });
+    return askQuery(k, q.value());
+}
+
+/// `lookup {service, query}`: the output-list's outputs.
+fn askQuery(k: *Kernel, query: Value) ![]const Got {
+    const a = k.a;
+    var arg = cbor.MapBuilder.init(a);
+    try arg.put("service", cbor.string(SERVICE));
+    try arg.put("query", query);
+    const ans = try lookup.handle(k, opns_lookup, "lookup", arg.value());
+    try testing.expectEqualStrings("output-list", Value.str(ans.get("type")).?);
+    const outs = ans.get("outputs").?.array;
+    const got = try a.alloc(Got, outs.len);
+    for (outs, got) |o, *g| g.* = .{
+        .txid = try hdr.fromHex(Value.str(o.get("txid")).?),
+        .vout = @intCast(Value.intOf(o.get("outputIndex")).?),
+        .context = Value.bytesOf(o.get("context")),
+    };
+    return got;
+}
+
+/// The spender answer is exactly `want` (spender, input index), no context; and each output MATCHES
+/// the outpoint asked as a caller matches it: the spender (the BEEF's last transaction: its
+/// `chain/tx` here) has at `inputs[outputIndex]` that outpoint.
+fn expectSpenders(k: *Kernel, got: []const Got, want: []const struct { []const u8, u32, Out }) !void {
+    try testing.expectEqual(want.len, got.len);
+    for (want, got) |x, g| {
+        try testing.expectEqualSlices(u8, &w.beef.txidOf(x[0]), &g.txid);
+        try testing.expectEqual(x[1], g.vout);
+        try testing.expect(g.context == null);
+        const raw = Value.bytesOf(k.latest(try std.fmt.allocPrint(k.a, "chain/tx/{s}", .{&hexOf(g.txid)})).?.record).?;
+        const in = (try Tx.parse(k.a, raw)).inputs[g.vout].previous_outpoint;
+        try testing.expectEqualSlices(u8, &x[2].txid, &in.txid.bytes);
+        try testing.expectEqual(x[2].vout, in.index);
+    }
+}
+
+test "lookup: spender: one query of four listings (one bought, one cancelled, two unspent) answers the purchase and the cancel in the order asked, each at its spending input; matched by inputs[outputIndex]; the purchase rolled back: no output, restored: again; an empty list: none" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try Fixtures.load(a);
+    var k: Kernel = .{ .a = a };
+    try playAll(&k, try treeRaws(a, f));
+    const vector = try hexFile(a, "src/fixtures/ordlock/v2_listing_vector.hex");
+    var listings: [4]Out = undefined;
+    for ([_][]const u8{ "935e2a47", "2b00ff12", "29ad92e0", "2b17a6c5" }, &listings, 0..) |p, *l, i| {
+        const raw = try mkv(a, &.{originOf(f, p)}, &.{.{ .script = vector, .sats = 1 }}, @intCast(170 + i));
+        try testing.expectEqualSlices(u32, &.{0}, (try play(&k, raw)).outputs);
+        l.* = outAt(raw, 0);
+    }
+    try expectSpenders(&k, try askSpender(&k, &listings), &.{});
+    // Bought: "j"'s listing at input 1 (front funding, the listing, more funding); the name lands on 2.
+    const front = try funding(a, &.{ 1000, 500 }, 181);
+    const buy = try mkv(a, &.{ outAt(front, 0), listings[1], outAt(front, 1) }, &.{ .{ .script = "\x51", .sats = 0 }, .{ .script = "\x51", .sats = 1000 }, .{ .script = "\x53", .sats = 1 }, .{ .script = "\x51", .sats = 499 } }, 182);
+    try testing.expectEqualSlices(u32, &.{2}, (try playWith(&k, buy, &.{front})).outputs);
+    // Cancelled: "s"'s listing at input 0, back to a plain 1-sat output.
+    const fund = try funding(a, &.{500}, 183);
+    const cancel = try mkv(a, &.{ listings[0], outAt(fund, 0) }, &.{ .{ .script = "\x51", .sats = 1 }, .{ .script = "\x51", .sats = 490 } }, 184);
+    try testing.expectEqualSlices(u32, &.{0}, (try play(&k, cancel)).outputs);
+    // Asked j, sh, s, shr: the purchase (input 1), then the cancel (input 0).
+    const asked = [_]Out{ listings[1], listings[2], listings[0], listings[3] };
+    try expectSpenders(&k, try askSpender(&k, &asked), &.{ .{ buy, 1, listings[1] }, .{ cancel, 0, listings[0] } });
+    // Asked the other way round: the other order.
+    try expectSpenders(&k, try askSpender(&k, &.{ listings[0], listings[1] }), &.{ .{ cancel, 0, listings[0] }, .{ buy, 1, listings[1] } });
+    // The purchase rolled back: no output for "j"; restored: answered again.
+    try rollback(&k, buy);
+    try expectSpenders(&k, try askSpender(&k, &asked), &.{.{ cancel, 0, listings[0] }});
+    try restore(&k, buy);
+    try expectSpenders(&k, try askSpender(&k, &asked), &.{ .{ buy, 1, listings[1] }, .{ cancel, 0, listings[0] } });
+    // The spender's chain/tx not held: no output for it.
+    k.drop(try std.fmt.allocPrint(a, "chain/tx/{s}", .{&hexOf(w.beef.txidOf(cancel))}));
+    try expectSpenders(&k, try askSpender(&k, &asked), &.{.{ buy, 1, listings[1] }});
+    // An empty list: an empty output-list.
+    try expectSpenders(&k, try askSpender(&k, &.{}), &.{});
+}
+
+test "lookup: spender: a batch purchase spending two asked names answers two outputs, the same txid at different input indexes; not listing-specific (a plain name's transfer); an outpoint the topic never held: no output" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try Fixtures.load(a);
+    var k: Kernel = .{ .a = a };
+    try playAll(&k, try treeRaws(a, f));
+    const s = originOf(f, "935e2a47");
+    const j = originOf(f, "2b00ff12");
+    const fund = try funding(a, &.{ 10000, 500 }, 191);
+    const batch = try mkv(a, &.{ outAt(fund, 0), s, j, outAt(fund, 1) }, &.{
+        .{ .script = "\x51", .sats = 7000 }, .{ .script = "\x51", .sats = 1000 }, .{ .script = "\x51", .sats = 2000 },
+        .{ .script = "\x51", .sats = 1 },    .{ .script = "\x51", .sats = 1 },    .{ .script = "\x51", .sats = 498 },
+    }, 192);
+    try testing.expectEqualSlices(u32, &.{ 3, 4 }, (try playWith(&k, batch, &.{fund})).outputs);
+    try expectSpenders(&k, try askSpender(&k, &.{ s, j }), &.{ .{ batch, 1, s }, .{ batch, 2, j } });
+    // A plain name output moved on: its spender.
+    const sh = originOf(f, "29ad92e0");
+    const t1 = try mkv(a, &.{sh}, &.{.{ .script = "\x51", .sats = 1 }}, 193);
+    _ = try play(&k, t1);
+    // Never held by the topic (a funding output the batch spent; an outpoint of nothing); unspent
+    // (t1's landing): no output.
+    try expectSpenders(&k, try askSpender(&k, &.{ outAt(fund, 0), .{ .txid = @splat(0x77), .vout = 0 }, outAt(t1, 0), sh, j }), &.{ .{ t1, 0, sh }, .{ batch, 2, j } });
+}
+
+test "lookup: spender: outpoints missing or not a list, an element of 63 hex, with no dot, a vout no number, or not text: BadQuery" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var k: Kernel = .{ .a = a };
+    const h = hexOf(@splat(0x11));
+    const good = cbor.string(try std.fmt.allocPrint(a, "{s}.0", .{&h}));
+    const bad = [_]?Value{
+        null,
+        cbor.string("x"),
+        .{ .map = &.{} },
+        .{ .array = &.{ good, cbor.string(try std.fmt.allocPrint(a, "{s}.0", .{h[0..63]})) } },
+        .{ .array = &.{cbor.string(try std.fmt.allocPrint(a, "{s}0", .{&h}))} },
+        .{ .array = &.{cbor.string(try std.fmt.allocPrint(a, "{s}.x", .{&h}))} },
+        .{ .array = &.{ good, cbor.int(1) } },
+        .{ .array = &.{.{ .bytes = &h }} },
+    };
+    for (bad) |b| {
+        var q = cbor.MapBuilder.init(a);
+        try q.put("type", cbor.string("spender"));
+        if (b) |x| try q.put("outpoints", x);
+        var arg = cbor.MapBuilder.init(a);
+        try arg.put("service", cbor.string(SERVICE));
+        try arg.put("query", q.value());
+        try testing.expectError(error.BadQuery, lookup.handle(&k, opns_lookup, "lookup", arg.value()));
+    }
+    // The same element well formed: answered (none spent here).
+    var q = cbor.MapBuilder.init(a);
+    try q.put("type", cbor.string("spender"));
+    try q.put("outpoints", .{ .array = &.{good} });
+    try testing.expectEqual(@as(usize, 0), (try askQuery(&k, q.value())).len);
+}
+
 // --- the outpoint route (src/lookup.zig `outputAnswer`, the page program's read `output`) ---
 
 const Answered = struct { status: i128, type: []const u8, body: []const u8 };
