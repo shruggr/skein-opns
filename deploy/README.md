@@ -139,7 +139,7 @@ The repositories take each other by local paths: skein's `next` at `../wt-skein-
 ### An instance made from an earlier image
 
 A new image changes nothing in an instance by itself. Start the new binary on the same home, then `skein
-update -new <new image> -old <the image before>` (skein's `docs/HOST.md`) writes the requests that bring the
+update -new <new image> -old <the image before>` (skein's `docs/APPS.md`) writes the requests that bring the
 instance to it, which root sends. Its overlay registrations stand.
 
 ### A registration by hand
