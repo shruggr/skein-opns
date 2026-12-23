@@ -105,18 +105,17 @@ It installs beside `opns` and the signer app.
   outpoint is 400 `ERR_INVALID_REGISTRATION`. Asked by the check and again in each of the two steps. The answer,
   200 `{certificate, keyringForSubject}`: the BRC-169 handle certificate, the instance's identity key its
   certifier, the published key its subject, the published output its revocation outpoint; the fields encrypted
-  for the subject. One certificate per output: asked again, the same answer.
+  for the subject. One certificate per output: asked again, the same answer, nothing stated.
 - **Its facts**, stated together in the last step:
   - `handles/key/<key hex>`: THE KEY (33 bytes; the type `bin/key.wasm`, `handles/src/key.zig`) while it is
     hosted, ZEROS (the zero hash) when it is not, as `chain/tx/<txid>` is the transaction or zeros. A reader
     takes zeros as not hosted. Nothing states zeros yet. The messagebox reads it.
   - `handles/cert/<name>`: the certificate as anyone reads it (the fields plain). It names the key.
-- **`handles.resolve`** (the image's row `/.well-known/metanet-handles/resolve?handle=`, BRC-169 5.2): the LATEST
-  certificate stated for the name, 200 while its revocation outpoint is where the name is now; 410
-  `handle-revoked` once the name left it, until the new output is registered; 404 `handle-not-found`; 400
-  `malformed-handle`. The certificate's history is not read here: when a later owner's registered publish is
-  rolled back, the earlier owner registers again (`deploy/README.md`, "A registration by hand", says how the
-  identical request is answered).
+- **`handles.resolve`** (the image's row `/.well-known/metanet-handles/resolve?handle=`, BRC-169 5.2): of the
+  certificates stated for the name over time, newest first, the one whose revocation outpoint is where the
+  name is now: 200; 410 `handle-revoked` when none is (the name moved, and its new output is not registered);
+  404 `handle-not-found` when none was ever stated; 400 `malformed-handle`. When a later owner's registered
+  publish is rolled back, the earlier owner's certificate answers again by itself.
 - **`handles.manifest`** (the image's row `/manifest.json`): the page's manifest with `metanet.trust` (the
   certifier) and `metanet.handles` (`version`, `resolve`, `messagebox`, and `domain`, which the page reads).
 - **`config.handles`**: `domain` (required, no default), `origin`, `messagebox`, `name`, `note`, `icon`.

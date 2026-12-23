@@ -281,27 +281,26 @@ pub fn end(f: *Register, s: anytype, outcomes: []const sk.Outcome) !sk.Next {
     return s.done(try jsonAnswer(a, 200, issued.holder));
 }
 
-/// The answer of the registration that certified this output already, given again; null: none did. One
-/// output has one certificate. When another certificate was stated since (another owner's publish, rolled
-/// back after it was registered), this output's is stated again, so the latest is the current output's.
-/// The wallet's copy is in no fact: it is read from the step that stated the certificate, whose
-/// client's answer it is.
+/// The row of the certificate stated for the output `text`, among a name's (its history, newest first).
+fn certOf(rows: []const Value, text: []const u8) ?Value {
+    var i = rows.len;
+    while (i > 0) {
+        i -= 1;
+        if (eql(u8, outputOf(rows[i].get("record") orelse .null), text)) return rows[i];
+    }
+    return null;
+}
+
+/// The answer of the registration that certified this output already, given again, nothing stated; null:
+/// none did. One output has one certificate. The wallet's copy is in no fact: it is read from the step
+/// that stated the certificate, whose client's answer it is.
 fn answeredBefore(s: anytype, p: Published) !?Value {
     const a = s.a;
-    const text = try issue.outpointText(a, p.output);
-    const name = try certName(a, p.name);
-    const rows = try rowsOf(s, name, false);
-    var i = rows.len;
-    const row = while (i > 0) {
-        i -= 1;
-        if (eql(u8, outputOf(rows[i].get("record") orelse .null), text)) break rows[i];
-    } else return null;
+    const row = certOf(try rowsOf(s, try certName(a, p.name), false), try issue.outpointText(a, p.output)) orelse return null;
     const tick = Value.intOf(field(row.get("version"), "tick")) orelse return sk.report("handles: a certificate's row has no tick");
     const steps = try s.facts(try sk.stepQuery(a, @intCast(tick)));
     if (steps != .array or steps.array.len == 0) return sk.report("handles: no step at a certificate's tick");
     const client = field(steps.array[0].get("record"), "client") orelse return sk.report("handles: the step that stated a certificate answered no client");
-    try host(s, p.key);
-    if (i + 1 < rows.len) try s.stateId(name, sk.Id.fromValue(row.get("id")) orelse return sk.report("handles: a certificate's row has no ID"));
     var m = cbor.MapBuilder.init(a);
     for ([_][]const u8{ "status", "type", "body" }) |k| try m.put(k, client.get(k));
     return m.value();
@@ -388,9 +387,9 @@ fn resolve(r: *sk.Read, req: sk.Request) anyerror!Value {
     return resolution(r, req.query);
 }
 
-/// The resolution, over a read's context: the latest certificate stated for the name, while its
-/// revocation outpoint is where the name is now; 410 once the name has left it; 404 when none was
-/// stated.
+/// The resolution, over a read's context: of the certificates stated for the name over time, newest
+/// first, the one whose revocation outpoint is where the name is now (an earlier one again when a later
+/// owner's publish was rolled back); 410 when none is; 404 when none was ever stated.
 pub fn resolution(c: anytype, query: []const u8) !Value {
     const a = c.a;
     const cfg = try config(c);
@@ -398,11 +397,11 @@ pub fn resolution(c: anytype, query: []const u8) !Value {
     if (!isName(p.handle)) return resolutionError(a, 400, "malformed-handle", "want ?handle=<handle>, of a-z, 0-9 and -");
     const missing = try std.fmt.allocPrint(a, "no handle {s}@{s} here", .{ p.handle, p.domain });
     if (!eql(u8, p.domain, cfg.domain)) return resolutionError(a, 404, "handle-not-found", missing);
-    const rows = try rowsOf(c, try certName(a, p.handle), true);
+    const rows = try rowsOf(c, try certName(a, p.handle), false);
     if (rows.len == 0) return resolutionError(a, 404, "handle-not-found", missing);
-    const cert = rows[rows.len - 1].get("record") orelse .null;
-    const now = (try currentOutput(c, p.handle)) orelse "";
-    if (!eql(u8, now, outputOf(cert))) return resolutionError(a, 410, "handle-revoked", try std.fmt.allocPrint(a, "{s}@{s} was registered, and its name has moved since", .{ p.handle, p.domain }));
+    const row = certOf(rows, (try currentOutput(c, p.handle)) orelse "") orelse
+        return resolutionError(a, 410, "handle-revoked", try std.fmt.allocPrint(a, "{s}@{s} was registered, and its name has moved since", .{ p.handle, p.domain }));
+    const cert = row.get("record") orelse .null;
     var m = cbor.MapBuilder.init(a);
     try m.put("metanetHandles", cbor.string(HANDLES_VERSION));
     try m.put("handle", cbor.string(p.handle));

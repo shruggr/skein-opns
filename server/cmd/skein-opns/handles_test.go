@@ -372,6 +372,32 @@ func (o *opnsHost) listen(t *testing.T, k *ec.PrivateKey) *listener {
 	return l
 }
 
+// rejected: the network rejects c's transaction, once it was broadcast.
+func (o *opnsHost) rejected(t *testing.T, c coin) {
+	t.Helper()
+	txid := c.tx.TxID().String()
+	for end := time.Now().Add(30 * time.Second); len(o.arc.PostsOf(txid)) == 0; time.Sleep(50 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("%s was not broadcast\n%s", txid, o.logs())
+		}
+	}
+	o.arc.Reject(txid)
+}
+
+// resolveBecomes: wait until resolve answers status (a rejection reaches the instance by itself).
+func (o *opnsHost) resolveBecomes(t *testing.T, status int) {
+	t.Helper()
+	for end := time.Now().Add(30 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		st, m := o.resolve(t)
+		if st == status {
+			return
+		}
+		if time.Now().After(end) {
+			t.Fatalf("resolve: %d %v, want %d\n%s", st, m, status, o.logs())
+		}
+	}
+}
+
 func TestBinaryHandles(t *testing.T) {
 	g, f, fund := fixtureTx(t, genesisTxid), fixtureTx(t, fundingTxid), fixtureIn(t, "handles", saFundingTxid)
 	o := standUp(t, g, f, fund)
@@ -455,33 +481,25 @@ func TestBinaryHandles(t *testing.T) {
 			t.Fatalf("a message to %s: %d %s", pubHex(to), st, body)
 		}
 	}
-	// 6. L publishes again and registers, and the network rejects that transaction: the name is back at l1,
-	// and the latest certificate is the rejected output's: 410.
-	l2 := l1.publish(t, l, domain, "El")
-	o.admitted(t, l2)
-	o.registered(t, identity, l, l2)
-	for end := time.Now().Add(30 * time.Second); len(o.arc.PostsOf(l2.tx.TxID().String())) == 0; time.Sleep(50 * time.Millisecond) {
-		if time.Now().After(end) {
-			t.Fatalf("l2 was not broadcast\n%s", o.logs())
+	// 6. L sends the name on to B, who publishes and registers; the network rejects B's publish, then the
+	// transfer to B: the name is back at l1, and resolve answers L's certificate again with no new request.
+	b := newKey(t)
+	toB := coin{l1.move(t, p2pkhLock(t, b)), 0, p2pkhUnlock(t, b)}
+	o.admitted(t, toB)
+	b1 := toB.publish(t, b, domain, "Bee")
+	o.admitted(t, b1)
+	o.registered(t, identity, b, b1)
+	o.rejected(t, b1)
+	o.resolveBecomes(t, 410) // at toB: B holds the name there, with no profile and no certificate
+	o.refused(t, registration(b1)+" ", 404, "ERR_NOT_ADMITTED")
+	o.rejected(t, toB)
+	o.resolveBecomes(t, 200)
+	o.resolves(t, l, l1)
+	// The registration of l1 again, the same bytes and others: the first answer, nothing stated.
+	for _, body := range []string{registration(l1), registration(l1) + " "} {
+		if st, ans := o.post(t, body); st != 200 || ans != lFirst {
+			t.Fatalf("registering l1 again: %d %s", st, ans)
 		}
-	}
-	o.arc.Reject(l2.tx.TxID().String())
-	for end := time.Now().Add(30 * time.Second); ; time.Sleep(50 * time.Millisecond) {
-		if st, _ := o.resolve(t); st == 410 {
-			break
-		} else if time.Now().After(end) {
-			t.Fatalf("resolve after the rejection: %d\n%s", st, o.logs())
-		}
-	}
-	o.refused(t, registration(l2)+" ", 404, "ERR_NOT_ADMITTED")
-	// The identical request is the thread that already ended: its first answer, nothing run, still 410. A
-	// request that differs by a byte is a new thread: l1's certificate stated again, 200.
-	if st, ans := o.post(t, registration(l1)); st != 200 || ans != lFirst {
-		t.Fatalf("the identical request: %d %s", st, ans)
-	}
-	o.revoked(t, "after the identical request")
-	if st, ans := o.post(t, registration(l1)+" "); st != 200 || ans != lFirst {
-		t.Fatalf("registering l1 again: %d %s", st, ans)
 	}
 	o.resolves(t, l, l1)
 	// 7. A restart: the same answers.
@@ -491,12 +509,13 @@ func TestBinaryHandles(t *testing.T) {
 		t.Fatalf("a message to L after the restart: %d %s", st, body)
 	}
 	o.stop(t)
-	handlesFacts(t, o.home, k, l, []string{k1.outpoint(), k2.outpoint(), l1.outpoint(), l2.outpoint(), l1.outpoint()})
+	handlesFacts(t, o.home, []*ec.PrivateKey{k, nil, l, b}, []string{k1.outpoint(), k2.outpoint(), l1.outpoint(), b1.outpoint()})
 }
 
 // handlesFacts: everything the handles app stated in the home (its host stopped): the certificates of sa naming
-// outputs in this order, and each key's one fact, the key itself, in the step of its first certificate.
-func handlesFacts(t *testing.T, home string, k, l *ec.PrivateKey, outputs []string) {
+// outputs in this order, and each key's one fact, the key itself, in the step of its first certificate (keys: by
+// certificate, nil where the key was hosted already).
+func handlesFacts(t *testing.T, home string, keys []*ec.PrivateKey, outputs []string) {
 	t.Helper()
 	h, err := host.Start(context.Background(), host.Config{Home: home, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	if err != nil {
@@ -514,8 +533,14 @@ func handlesFacts(t *testing.T, home string, k, l *ec.PrivateKey, outputs []stri
 		if err != nil {
 			return err
 		}
-		if len(all) != len(outputs)+2 {
-			t.Errorf("%d facts under handles/, want %d: %v", len(all), len(outputs)+2, all)
+		want := len(outputs)
+		for _, key := range keys {
+			if key != nil {
+				want++
+			}
+		}
+		if len(all) != want {
+			t.Errorf("%d facts under handles/, want %d: %v", len(all), want, all)
 		}
 		certs, err := versionsOf(v, "handles/cert/"+saName)
 		if err != nil {
@@ -533,7 +558,10 @@ func handlesFacts(t *testing.T, home string, k, l *ec.PrivateKey, outputs []stri
 				t.Errorf("certificate %d: %v %v, want of %s", i, m, err, outputs[i])
 			}
 		}
-		for i, key := range map[int]*ec.PrivateKey{0: k, 2: l} {
+		for i, key := range keys {
+			if key == nil {
+				continue
+			}
 			vs, err := versionsOf(v, "handles/key/"+pubHex(key))
 			if err != nil || len(vs) != 1 {
 				t.Fatalf("handles/key/%s: %d versions, %v", pubHex(key), len(vs), err)

@@ -168,10 +168,7 @@ curl -s 'R/.well-known/metanet-handles/resolve?handle=<name>'                   
   (the name has moved on), 422 (no valid profile there, or one for another domain).
 - **The identical request runs once.** The kernel names a request's thread by its content, so the same bytes
   again get the first answer, whatever it was, and nothing runs. A refusal of the CHECK starts no thread and
-  is asked afresh. This matters in one case: a later owner's registered publish was rejected by the network,
-  the name is back at your output, and `resolve` answers 410 because the latest certificate is the other's.
-  The identical request answers your certificate and leaves the 410; a request that differs in any byte (a
-  space in the body) is a new thread and states your certificate again: 200.
+  is asked afresh.
 
 ## 3. A systemd user unit
 

@@ -472,24 +472,26 @@ test "resolve: 200 for the current certificate; 410 once the name moved, was bur
     try (try resolved(&m, "handle=david")).expect(410, "handle-revoked");
 }
 
-test "a later registration rolled back: resolve reads the latest statement alone, so 410; the earlier owner's request (a new thread) states its certificate again: 200, no second certificate for the output" {
+test "a later owner's registered publish rolled back: resolve answers the earlier owner's certificate again, no new request; a repeat of that registration gives the first answer and states nothing" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var m = try Mock.init(a);
     try m.publish(.{ .output = out('a'), .name = "david", .owner = K });
     const first = try m.register(out('a'), null);
+    const before = try resolved(&m, "handle=david");
     try m.publish(.{ .output = out('b'), .name = "david", .owner = L });
-    _ = try m.register(out('b'), null);
-    try m.at.put(a, "david", out('a'));
     try (try resolved(&m, "handle=david")).expect(410, "handle-revoked");
+    _ = try m.register(out('b'), null);
+    try testing.expectEqualStrings(out('b'), Value.str((try resolved(&m, "handle=david")).body.get("certificate").?.get("revocationOutpoint")).?);
+    try m.at.put(a, "david", out('a'));
     for (0..2) |_| {
-        const again = try m.register(out('a'), null);
-        try testing.expectEqualStrings(first.raw, again.raw);
-        try testing.expectEqual(@as(usize, 3), m.count("handles/cert/david"));
         const r = try resolved(&m, "handle=david");
         try testing.expectEqual(@as(i128, 200), r.status);
-        try testing.expectEqualStrings(out('a'), Value.str(r.body.get("certificate").?.get("revocationOutpoint")).?);
+        try testing.expectEqualStrings(before.raw, r.raw);
+        try testing.expectEqualStrings(first.raw, (try m.register(out('a'), null)).raw);
+        try testing.expectEqual(@as(usize, 2), m.count("handles/cert/david"));
+        try testing.expectEqual(@as(usize, 4), m.count("handles/"));
     }
 }
 
