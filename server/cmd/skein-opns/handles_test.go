@@ -411,7 +411,7 @@ func TestBinaryHandles(t *testing.T) {
 	o.refused(t, registration(other), 422, "ERR_OTHER_DOMAIN")
 	k1 := other.publish(t, k, "X.test", "Kay") // the domain's case is nothing
 	o.admitted(t, k1)
-	o.refused(t, registration(other)+" ", 409, "ERR_NOT_CURRENT")
+	o.refused(t, registration(other), 409, "ERR_NOT_CURRENT") // the bytes refused 422 above: a check's refusal starts no thread
 	o.notHosted(t, l, k)
 	if st, _ := o.resolve(t); st != 404 {
 		t.Fatalf("resolve before any registration: %d", st)
