@@ -99,4 +99,6 @@ opns-fill -instance URL -state DIR [-source https://api.1sat.app/1sat] [-fetch 1
   it: the transaction and the answer are printed and in `problems.jsonl`, and nothing after it was sent; 3 a
   fetch failed or the instance could not be reached: run it again; 2 the command line.
 - A transaction the source has no bytes of (404) is listed as `no bytes` and what hangs from it is left out.
+  So is a transaction the instance asks a parent's values for (422 `MissingParents`) that the source has no bytes of (`parent`);
+  the parents it has are carried in the BEEF, sent again until the instance has them all.
 - A BEEF still unproven when it is submitted is broadcast by the instance, as any submission is.

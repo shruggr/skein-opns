@@ -43,7 +43,7 @@ type submittedRec struct {
 
 type problemRec struct {
 	Txid   string `json:"txid"`
-	At     string `json:"at"` // beef, spend, conflict, submit
+	At     string `json:"at"` // beef, spend, conflict, submit, parent, lost
 	Vout   uint32 `json:"vout,omitempty"`
 	Status int    `json:"status"`
 	Body   string `json:"body"`
@@ -280,7 +280,7 @@ func (s *state) standing() []problemRec {
 			_, settled = s.txs[p.Txid]
 		case "spend":
 			_, settled = s.spends[outpoint(p.Txid, p.Vout)]
-		case "submit":
+		case "submit", "parent":
 			_, settled = s.submitted[p.Txid]
 		}
 		if !settled {

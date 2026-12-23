@@ -504,6 +504,13 @@ func (f *fill) submitAll(limit int) error {
 		}
 		start := time.Now()
 		status, body, err := f.instance.submit(r.Txid, raw, f.source.beef)
+		if np := (*noParent)(nil); errors.As(err, &np) {
+			// Never to be judged: left out, and with it whatever follows its outputs.
+			if err := f.putProblem(problemRec{Txid: r.Txid, At: "parent", Status: http.StatusNotFound, Body: np.Error()}); err != nil {
+				return err
+			}
+			continue
+		}
 		if err != nil {
 			progress()
 			return fmt.Errorf("%s was not submitted: %w", r.Txid, err)
