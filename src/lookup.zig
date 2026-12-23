@@ -352,15 +352,52 @@ fn one(a: Allocator, o: Outpoint, context: ?[]const u8) !lookup.Answer {
 
 const none: lookup.Answer = .{ .output_list = &.{} };
 
-const Listed = struct { at: Outpoint, name: []const u8, version: Version };
+/// One version of an `opns/listed/<name>` fact; `newer` the place of the name's next version.
+const Listing = struct { at: ?Outpoint, name: []const u8, version: Version, newer: ?usize = null };
 
-fn newerFirst(_: void, x: Listed, y: Listed) bool {
-    return Version.lessThan(y.version, x.version);
+/// Every version of every `opns/listed/<name>`, oldest first (the kernel's prefix read: version order),
+/// by ONE read of the facts.
+fn listings(a: Allocator, svc: *Service) ![]const Listing {
+    var q = cbor.MapBuilder.init(a);
+    try q.put("prefix", cbor.string(listed_prefix));
+    const rows = try svc.facts(q.value());
+    if (rows != .array) return error.BadFacts;
+    const all = try a.alloc(Listing, rows.array.len);
+    var last = std.StringHashMap(usize).init(a);
+    for (rows.array, all, 0..) |r, *l, i| {
+        const full = Value.str(r.get("name")) orelse return error.BadFacts;
+        if (!std.mem.startsWith(u8, full, listed_prefix)) return error.BadFacts;
+        const name = full[listed_prefix.len..];
+        l.* = .{ .at = try outpointOf(r.get("record")), .name = name, .version = Version.of(r.get("version")) };
+        const e = try last.getOrPut(name);
+        if (e.found_existing) all[e.value_ptr.*].newer = i;
+        e.value_ptr.* = i;
+    }
+    return all;
+}
+
+/// Whether a listing is live: its output is in the topic (its transaction counts) and unspent there.
+fn live(a: Allocator, svc: *Service, at: Outpoint) !bool {
+    return try counts(a, svc, at.txid) and !try spentLive(a, svc, at);
+}
+
+/// Whether a version of the same name on an earlier page (not before `before`) is live, so the name was
+/// answered there. The same output stated again (a restore) is as live as `l`, which is live.
+fn answeredBefore(a: Allocator, svc: *Service, all: []const Listing, l: Listing, before: Version) !bool {
+    var next = l.newer;
+    while (next) |j| : (next = all[j].newer) {
+        if (all[j].version.lessThan(before)) continue;
+        const at = all[j].at orelse continue;
+        if (std.meta.eql(at, l.at.?) or try live(a, svc, at)) return true;
+    }
+    return false;
 }
 
 /// The live listings: per name, the newest version of `opns/listed/<name>` whose output is in the
 /// topic (its transaction counts) and unspent there (no live spender: `overlay/spent/tm_opns/<outpoint>`),
-/// placed by that version; newest first, those before `before`, the first `limit`.
+/// placed by that version; newest first, those before `before`, the first `limit`. The listed facts are
+/// read once; whether a listing is live is read from the newest down, from `before`, and no further than
+/// the page's last row.
 fn listed(a: Allocator, svc: *Service, query: Value) !lookup.Answer {
     var before: ?Version = null;
     if (query.get("before")) |b| if (b != .null) {
@@ -369,46 +406,32 @@ fn listed(a: Allocator, svc: *Service, query: Value) !lookup.Answer {
         const i = Value.intOf(b.get("i")) orelse return error.BadQuery;
         before = .{ .tick = std.math.cast(i64, t) orelse return error.BadQuery, .i = std.math.cast(i64, i) orelse return error.BadQuery };
     };
-    var limit: ?usize = null;
+    var limit: usize = std.math.maxInt(usize);
     if (query.get("limit")) |l| if (l != .null) {
         limit = std.math.cast(usize, Value.intOf(l) orelse return error.BadQuery) orelse return error.BadQuery;
     };
-    var q = cbor.MapBuilder.init(a);
-    try q.put("prefix", cbor.string(listed_prefix));
-    try q.put("latest", .{ .bool = true });
-    const rows = try svc.facts(q.value());
-    if (rows != .array) return error.BadFacts;
-    var got: std.ArrayList(Listed) = .empty;
-    for (rows.array) |r| {
-        const full = Value.str(r.get("name")) orelse return error.BadFacts;
-        if (!std.mem.startsWith(u8, full, listed_prefix)) continue;
-        const name = full[listed_prefix.len..];
-        const hist = try history(a, svc, full);
-        var j = hist.len;
-        while (j > 0) {
-            j -= 1;
-            const o = (try outpointOf(hist[j].get("record"))) orelse continue;
-            if (!try counts(a, svc, o.txid)) continue;
-            if (try spentLive(a, svc, o)) continue;
-            const v = Version.of(hist[j].get("version"));
-            if (before) |b| if (!v.lessThan(b)) break;
-            try got.append(a, .{ .at = o, .name = name, .version = v });
-            break;
-        }
-    }
-    std.mem.sort(Listed, got.items, {}, newerFirst);
-    const n = if (limit) |l| @min(l, got.items.len) else got.items.len;
-    const outs = try a.alloc(lookup.Output, n);
-    for (got.items[0..n], outs) |x, *o| {
+    const all = try listings(a, svc);
+    var answered = std.StringHashMap(void).init(a);
+    var outs: std.ArrayList(lookup.Output) = .empty;
+    var i = all.len;
+    while (i > 0 and outs.items.len < limit) {
+        i -= 1;
+        const l = all[i];
+        if (before) |b| if (!l.version.lessThan(b)) continue;
+        const at = l.at orelse continue;
+        if (answered.contains(l.name)) continue;
+        if (!try live(a, svc, at)) continue;
+        try answered.put(l.name, {});
+        if (before) |b| if (try answeredBefore(a, svc, all, l, b)) continue;
         var v = cbor.MapBuilder.init(a);
-        try v.put("tick", cbor.int(x.version.tick));
-        try v.put("i", cbor.int(x.version.i));
+        try v.put("tick", cbor.int(l.version.tick));
+        try v.put("i", cbor.int(l.version.i));
         var m = cbor.MapBuilder.init(a);
-        try m.put("name", cbor.string(x.name));
+        try m.put("name", cbor.string(l.name));
         try m.put("version", v.value());
-        o.* = .{ .txid = x.at.txid, .vout = x.at.vout, .context = try cbor.encode(a, m.value()) };
+        try outs.append(a, .{ .txid = at.txid, .vout = at.vout, .context = try cbor.encode(a, m.value()) });
     }
-    return .{ .output_list = outs };
+    return .{ .output_list = outs.items };
 }
 
 /// `{type: "spender", outpoints: ["<txid hex>.<vout>", …]}`: one output per asked outpoint that has
@@ -502,7 +525,7 @@ pub fn outputAnswer(cx: anytype, req: sk.Request) !Value {
 }
 
 pub fn metadata(_: Allocator, _: []const u8) anyerror!lookup.Metadata {
-    return .{ .name = "OpNS", .short_description = "OpNS: where a name is now, which names are listed, and which mine to mine a name from", .version = "0.6.0" };
+    return .{ .name = "OpNS", .short_description = "OpNS: where a name is now, which names are listed, and which mine to mine a name from", .version = "0.6.1" };
 }
 
 pub fn documentation(_: Allocator, _: []const u8) anyerror![]const u8 {

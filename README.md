@@ -1,7 +1,7 @@
 # skein-opns
 
 OpNS on skein next. The app `handles` (0.1.0, `handles/`) registers a name as a handle of the site. The app
-`opns` (0.6.0) is a topic manager and a lookup service that skein-overlay's
+`opns` (0.6.1) is a topic manager and a lookup service that skein-overlay's
 overlay app runs, and the page that reads them, for the one mainnet OpNS tree (genesis
 `58b7558ea379f24266c7e2f5fe321992ad9a724fd7a87423ba412677179ccb25_0`): the mint tree, and every name
 it mints followed from its mint forward.

@@ -363,7 +363,7 @@ func submit(t *testing.T, addr string, beef []byte) (int, string) {
 // an asset, a missing file 404; the topic listed; the reads through /overlay/lookup (BRC-24): the name
 // s at the mint's output 2; an unminted name's mine (sx: the mine s, output 1, context "s"; b: the root,
 // output 0, context empty); the minted name's own output for a mine read; the spender of the name's
-// origin (none: unspent here). The outpoint route (the app's row /opns/output/, opns.page.output, which
+// origin and the listings (none: unspent and unlisted here). The outpoint route (the app's row /opns/output/, opns.page.output, which
 // wins over the root row): the origin answers {name, origin}; the mint's output 0 (a mine) 404.
 func reads(t *testing.T, addr string) {
 	t.Helper()
@@ -401,11 +401,12 @@ func reads(t *testing.T, addr string) {
 			t.Fatalf("lookup %s: %d %s", q.query, st, body)
 		}
 	}
-	spender := `{"type":"spender","outpoints":["` + mintTxid + `.2"]}`
-	sreq, _ := http.NewRequest("POST", "http://"+addr+"/@"+instance+"/overlay/lookup", strings.NewReader(`{"service":"ls_opns","query":`+spender+`}`))
-	sreq.Header.Set("content-type", "application/json")
-	if st, body := do(t, sreq); st != 200 || body != `{"type":"output-list","outputs":[]}` {
-		t.Fatalf("lookup %s: %d %s", spender, st, body)
+	for _, q := range []string{`{"type":"spender","outpoints":["` + mintTxid + `.2"]}`, `{"type":"listed","limit":20}`} {
+		req, _ := http.NewRequest("POST", "http://"+addr+"/@"+instance+"/overlay/lookup", strings.NewReader(`{"service":"ls_opns","query":`+q+`}`))
+		req.Header.Set("content-type", "application/json")
+		if st, body := do(t, req); st != 200 || body != `{"type":"output-list","outputs":[]}` {
+			t.Fatalf("lookup %s: %d %s", q, st, body)
+		}
 	}
 	for _, o := range []struct {
 		vout   int

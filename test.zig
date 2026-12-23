@@ -224,6 +224,8 @@ const Kernel = struct {
     rows: std.ArrayList(Row) = .empty,
     tick: i64 = 100,
     i: i64 = 0,
+    /// The `facts` calls made.
+    reads: usize = 0,
 
     fn rowValue(k: *Kernel, r: Row) !Value {
         var v = cbor.MapBuilder.init(k.a);
@@ -238,6 +240,7 @@ const Kernel = struct {
     }
 
     pub fn facts(k: *Kernel, q: Value) !Value {
+        k.reads += 1;
         var out_rows: std.ArrayList(Value) = .empty;
         const only_latest = if (q.get("latest")) |l| l == .bool and l.bool else false;
         if (Value.str(q.get("prefix"))) |p| {
@@ -751,14 +754,14 @@ test "metadata and documentation of both programs through the contracts" {
     try arg.put("topic", cbor.string(TOPIC));
     const md = try topic.handle(&k, opns_topic, "metadata", arg.value());
     try testing.expectEqualStrings("OpNS", Value.str(md.get("name")).?);
-    try testing.expectEqualStrings("0.6.0", Value.str(md.get("version")).?);
+    try testing.expectEqualStrings("0.6.1", Value.str(md.get("version")).?);
     const doc = try topic.handle(&k, opns_topic, "documentation", arg.value());
     try testing.expect(std.mem.indexOf(u8, Value.str(doc.get("documentation")).?, "tm_opns") != null);
     var sarg = cbor.MapBuilder.init(a);
     try sarg.put("service", cbor.string(SERVICE));
     const lmd = try lookup.handle(&k, opns_lookup, "metadata", sarg.value());
     try testing.expectEqualStrings("OpNS", Value.str(lmd.get("name")).?);
-    try testing.expectEqualStrings("0.6.0", Value.str(lmd.get("version")).?);
+    try testing.expectEqualStrings("0.6.1", Value.str(lmd.get("version")).?);
     const ldoc = try lookup.handle(&k, opns_lookup, "documentation", sarg.value());
     try testing.expect(std.mem.indexOf(u8, Value.str(ldoc.get("documentation")).?, "ls_opns") != null);
 }
@@ -982,7 +985,7 @@ test "manifest: the app opns, its programs topic, lookup, page and profile at bi
     const j = try std.json.parseFromSliceLeaky(std.json.Value, a, @embedFile("etc/app.json"), .{});
     try testing.expectEqualStrings("app", j.object.get("kind").?.string);
     try testing.expectEqualStrings("opns", j.object.get("name").?.string);
-    try testing.expectEqualStrings("0.6.0", j.object.get("version").?.string);
+    try testing.expectEqualStrings("0.6.1", j.object.get("version").?.string);
     const ps = j.object.get("programs").?.object;
     try testing.expectEqual(@as(usize, 4), ps.count());
     try testing.expectEqualStrings("bin/topic.wasm", ps.get("topic").?.string);
@@ -1420,6 +1423,180 @@ test "lookup: listed pages with only what its answers give: three listings, two 
     // The context's version is the listed fact's own.
     const first = (try askListed(&k, null, 1))[0];
     try testing.expectEqual(try listedVersion(&k, "sh"), (try listedContext(a, first)).version);
+}
+
+test "lookup: listed between pages: a new listing, a sale and a relisting after page one leave page two the older rows, none twice; a rolled-back relisting answers the listing before it, in that one's place" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try Fixtures.load(a);
+    var k: Kernel = .{ .a = a };
+    try playAll(&k, try treeRaws(a, f));
+    const vector = try hexFile(a, "src/fixtures/ordlock/v2_listing_vector.hex");
+    var l: [4][]const u8 = undefined;
+    for ([_][]const u8{ "935e2a47", "2b00ff12", "29ad92e0", "2b17a6c5" }, &l, 0..) |p, *x, i| {
+        x.* = try mkv(a, &.{originOf(f, p)}, &.{.{ .script = vector, .sats = 1 }}, @intCast(150 + i));
+        if (i < 3) _ = try play(&k, x.*);
+    }
+    // s, j, sh listed in that order; page one is "sh".
+    const one = try askListed(&k, null, 1);
+    try expectListed(one, &.{.{ outAt(l[2], 0), "sh" }});
+    const cursor = (try listedContext(a, one[0])).version;
+    // Then "shr" is listed, "j" sold, "s" cancelled and listed again.
+    _ = try play(&k, l[3]);
+    _ = try play(&k, try mkv(a, &.{outAt(l[1], 0)}, &.{.{ .script = "\x53", .sats = 1 }}, 160));
+    const cancel = try mkv(a, &.{outAt(l[0], 0)}, &.{.{ .script = "\x51", .sats = 1 }}, 161);
+    _ = try play(&k, cancel);
+    const relist = try mkv(a, &.{outAt(cancel, 0)}, &.{.{ .script = vector, .sats = 1 }}, 162);
+    _ = try play(&k, relist);
+    try expectListed(try askListed(&k, cursor, 1), &.{});
+    try expectListed(try askListed(&k, null, null), &.{ .{ outAt(relist, 0), "s" }, .{ outAt(l[3], 0), "shr" }, .{ outAt(l[2], 0), "sh" } });
+    // The relisting and the cancel rolled back: the first listing of "s" is live again, last.
+    try rollback(&k, relist);
+    try rollback(&k, cancel);
+    try expectListed(try askListed(&k, null, null), &.{ .{ outAt(l[3], 0), "shr" }, .{ outAt(l[2], 0), "sh" }, .{ outAt(l[0], 0), "s" } });
+    try expectListed(try askListed(&k, cursor, 1), &.{.{ outAt(l[0], 0), "s" }});
+}
+
+/// A listing stated as facts alone: `name` listed at a made-up output, its transaction admitted.
+fn stateListing(k: *Kernel, name: []const u8, txid: [32]u8) !void {
+    k.tick += 1;
+    var ad = cbor.MapBuilder.init(k.a);
+    try ad.put("event", cbor.string(try admitName(k.a, txid)));
+    try ad.put("outputsToAdmit", try uintValues(k.a, &.{0}));
+    try ad.put("coinsToRetain", try uintValues(k.a, &.{}));
+    try ad.put("coinsRemoved", try uintValues(k.a, &.{}));
+    _ = try k.state(ad.value());
+    var m = cbor.MapBuilder.init(k.a);
+    try m.put("event", cbor.string(try std.fmt.allocPrint(k.a, "opns/listed/{s}", .{name})));
+    try m.put("txid", .{ .bytes = try k.a.dupe(u8, &txid) });
+    try m.put("vout", cbor.int(0));
+    _ = try k.state(m.value());
+}
+
+fn madeTxid(n: u32) [32]u8 {
+    var t: [32]u8 = @splat(0xab);
+    std.mem.writeInt(u32, t[0..4], n, .little);
+    return t;
+}
+
+test "lookup: a listed page reads what it answers: one read of the listed facts, two per live listing, the same with 40 or 400 names listed, on the first page and a later one; a sold listing passed over costs its spender's read more" {
+    for ([_]u32{ 40, 400 }) |n| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var k: Kernel = .{ .a = a };
+        for (0..n) |i| try stateListing(&k, try std.fmt.allocPrint(a, "n{d}", .{i}), madeTxid(@intCast(i)));
+        k.reads = 0;
+        const first = try askListed(&k, null, 10);
+        try testing.expectEqual(@as(usize, 10), first.len);
+        try testing.expectEqual(@as(usize, 1 + 2 * 10), k.reads);
+        k.reads = 0;
+        const second = try askListed(&k, (try listedContext(a, first[9])).version, 10);
+        try testing.expectEqual(@as(usize, 10), second.len);
+        try testing.expectEqualStrings(try std.fmt.allocPrint(a, "n{d}", .{n - 11}), (try listedContext(a, second[0])).name);
+        try testing.expectEqual(@as(usize, 1 + 2 * 10), k.reads);
+        // The newest sold: passed over, the page filled from the next.
+        k.tick += 1;
+        try k.stateId(try spentName(a, madeTxid(n - 1), 0), txId(madeTxid(0)));
+        k.reads = 0;
+        try testing.expectEqual(@as(usize, 10), (try askListed(&k, null, 10)).len);
+        try testing.expectEqual(@as(usize, 1 + 3 + 2 * 10), k.reads);
+    }
+}
+
+/// `listed` as it was answered before it read page by page (0.6.0): every name's newest live version
+/// found first, then sorted, then cut. Kept as the measure of the answers.
+fn listedWhole(k: *Kernel, before: ?[2]i64, limit: ?i64) ![]const Got {
+    const a = k.a;
+    const Found = struct {
+        got: Got,
+        version: [2]i64,
+        fn less(x: [2]i64, y: [2]i64) bool {
+            return x[0] < y[0] or (x[0] == y[0] and x[1] < y[1]);
+        }
+        fn newer(_: void, x: @This(), y: @This()) bool {
+            return less(y.version, x.version);
+        }
+    };
+    var found: std.ArrayList(Found) = .empty;
+    var seen = std.StringHashMap(void).init(a);
+    var i = k.rows.items.len;
+    while (i > 0) {
+        i -= 1;
+        const r = k.rows.items[i];
+        if (!std.mem.startsWith(u8, r.name, "opns/listed/") or seen.contains(r.name)) continue;
+        const txid = Value.bytesOf(r.record.get("txid")).?[0..32].*;
+        if ((try liveAdmit(k, txid)) == null) continue;
+        if (k.latest(try spentName(a, txid, 0))) |s| {
+            const by = w.store.bitcoinHash(s.id).?;
+            if (!eql(u8, &by, &@as([32]u8, @splat(0))) and (try liveAdmit(k, by)) != null) continue;
+        }
+        try seen.put(r.name, {});
+        const version: [2]i64 = .{ r.tick, r.i };
+        if (before) |b| if (!Found.less(version, b)) continue;
+        var v = cbor.MapBuilder.init(a);
+        try v.put("tick", cbor.int(r.tick));
+        try v.put("i", cbor.int(r.i));
+        var m = cbor.MapBuilder.init(a);
+        try m.put("name", cbor.string(r.name["opns/listed/".len..]));
+        try m.put("version", v.value());
+        try found.append(a, .{ .got = .{ .txid = txid, .vout = 0, .context = try cbor.encode(a, m.value()) }, .version = version });
+    }
+    std.mem.sort(Found, found.items, {}, Found.newer);
+    const n = if (limit) |x| @min(@as(usize, @intCast(x)), found.items.len) else found.items.len;
+    const out_ = try a.alloc(Got, n);
+    for (found.items[0..n], out_) |x, *o| o.* = x.got;
+    return out_;
+}
+
+test "lookup: listed answers what it answered when it read the whole market: 200 made-up markets (listed again, sold, rolled back, restored, in any order), every `before`, limits none, 0, 1, 3" {
+    var prng = std.Random.DefaultPrng.init(20261223);
+    const rnd = prng.random();
+    for (0..200) |_| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var k: Kernel = .{ .a = a };
+        var made: u32 = 0;
+        for (0..30) |_| {
+            const some = madeTxid(if (made == 0) 0 else rnd.uintLessThan(u32, made));
+            switch (rnd.uintLessThan(u8, 6)) {
+                0, 1, 2 => {
+                    try stateListing(&k, &.{'a' + rnd.uintLessThan(u8, 5)}, madeTxid(made));
+                    made += 1;
+                },
+                3 => { // sold, or the spender rolled back
+                    k.tick += 1;
+                    const by = if (rnd.boolean()) txId(madeTxid(rnd.uintLessThan(u32, made + 1))) else sk.Id.zero(.bitcoin_tx);
+                    try k.stateId(try spentName(a, some, 0), by);
+                },
+                4 => { // the listing rolled back
+                    k.tick += 1;
+                    try k.stateId(try admitName(a, some), sk.Id.zero(.dag_cbor));
+                },
+                else => if (made > 0) { // restored: admitted and stated again
+                    const name = for (k.rows.items) |r| {
+                        if (std.mem.startsWith(u8, r.name, "opns/listed/") and eql(u8, Value.bytesOf(r.record.get("txid")).?, &some)) break r.name["opns/listed/".len..];
+                    } else unreachable;
+                    try stateListing(&k, name, some);
+                },
+            }
+        }
+        var befores: std.ArrayList(?[2]i64) = .empty;
+        try befores.append(a, null);
+        for (k.rows.items) |r| try befores.append(a, .{ r.tick, r.i });
+        for (befores.items) |b| for ([_]?i64{ null, 0, 1, 3 }) |limit| {
+            const want = try listedWhole(&k, b, limit);
+            const got = try askListed(&k, b, limit);
+            try testing.expectEqual(want.len, got.len);
+            for (want, got) |x, g| {
+                try testing.expectEqualSlices(u8, &x.txid, &g.txid);
+                try testing.expectEqual(x.vout, g.vout);
+                try testing.expectEqualSlices(u8, x.context.?, g.context.?);
+            }
+        };
+    }
 }
 
 /// `lookup {service, query: {type: "spender", outpoints}}`, each outpoint as `<txid hex>.<vout>`: the

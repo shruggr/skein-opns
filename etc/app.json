@@ -1,7 +1,7 @@
 {
   "kind": "app",
   "name": "opns",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "programs": {
     "topic": "bin/topic.wasm",
     "lookup": "bin/lookup.wasm",
