@@ -1,7 +1,9 @@
 // Command skein-opns: the OpNS host as one program — the skein host (gohost/host) with the stock
-// `skein run` flags (skein's gohost/hostflags) and nothing of its own: the OpNS instance runs the chain
-// app, the overlay app and the OpNS app (this repository's `opns`) from the image this repository's
-// deploy/README.md assembles.
+// `skein run` flags (skein's gohost/hostflags) and one host-side service beside the front:
+// skein-messagebox's live channel (the Socket.IO endpoint the stock @bsv/message-box-client gets new
+// deliveries from), as the 1sat accounts host wires it. The OpNS instance runs the chain app, the overlay
+// app, the OpNS app and the handles app (this repository's), the signer app and the messagebox app, from
+// the image this repository's deploy/README.md assembles.
 //
 //	skein-opns run [-home DIR] [-network N] [-listen ADDR] [-headers URL] [-arc URL -arc-events URL] [-image NAME=FOLDER …] [flags]
 //	skein-opns version                         what this binary is
@@ -20,6 +22,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"runtime"
@@ -31,6 +35,8 @@ import (
 	"github.com/shruggr/skein/gohost/host"
 	"github.com/shruggr/skein/gohost/hostflags"
 	"github.com/shruggr/skein/gohost/kernelwasm"
+
+	"github.com/shruggr/skein-messagebox/server/live"
 )
 
 // stopGrace: how long a stop lets requests in flight finish before their connections are closed.
@@ -70,7 +76,10 @@ func cli(args []string, stdout, stderr io.Writer) int {
 func defaultHome() string { return hostflags.DefaultHome(".skein-opns") }
 
 // run: the stock `skein run` (skein's gohost/cmd/skein/main.go run): the flags, the broadcaster, libp2p
-// (none without -p2p-listen), the host, the header follower; the stop order on a signal.
+// (none without -p2p-listen), the host, the header follower; and the live channel. The mux and the stop
+// order are the accounts host's (1sat-accounts server/cmd/skein-accounts run): the host starts without a
+// listener, and this binary serves the live channel at /socket.io/ beside the front on the host's own
+// http.Server, at -listen.
 func run(args []string, stderr io.Writer) int {
 	fl := flag.NewFlagSet("run", flag.ContinueOnError)
 	fl.SetOutput(stderr)
@@ -115,7 +124,12 @@ func run(args []string, stderr io.Writer) int {
 		log.Error("not started: libp2p", "error", err)
 		return 1
 	}
+	// The live channel, registered as a host service, follows only rooms joined after its Start: what
+	// it is told before that wakes no one.
+	svc := live.New(live.Config{Log: log})
 	cfg := r.Config(log)
+	cfg.Listen = "" // this binary serves its own listener
+	cfg.Services = append(cfg.Services, svc.Service())
 	if bc != nil {
 		cfg.Services = append(cfg.Services, bc.Service())
 	}
@@ -124,6 +138,19 @@ func run(args []string, stderr io.Writer) int {
 	if err != nil {
 		log.Error("not started", "error", err)
 		return 1
+	}
+	// closeAll: what was started beside the host, in the stop order.
+	var follower interface{ Close() }
+	closeAll := func() {
+		if follower != nil {
+			follower.Close()
+		}
+		if peers != nil {
+			peers.Close()
+		}
+		if bc != nil {
+			bc.Close()
+		}
 	}
 	if bc != nil {
 		if err := bc.Start(h); err != nil {
@@ -143,18 +170,38 @@ func run(args []string, stderr io.Writer) int {
 			return 1
 		}
 	}
-	follower, err := r.StartHeaders(ctx, h, log)
+	hf, err := r.StartHeaders(ctx, h, log)
 	if err != nil {
 		log.Error("not started: the header follower", "error", err)
-		if peers != nil {
-			peers.Close()
-		}
-		if bc != nil {
-			bc.Close()
-		}
+		closeAll()
 		stopHost(h, log)
 		return 1
 	}
+	if hf != nil {
+		follower = hf
+	}
+	sockets, err := svc.Start(h)
+	if err != nil {
+		log.Error("not started: the live channel", "error", err)
+		closeAll()
+		stopHost(h, log)
+		return 1
+	}
+	mux := http.NewServeMux()
+	mux.Handle(live.Path, sockets)
+	mux.Handle("/", h.Front())
+	srv := h.Server(mux)
+	l, err := net.Listen("tcp", r.Listen)
+	if err != nil {
+		log.Error("not started: listening", "addr", r.Listen, "error", err)
+		svc.Close()
+		closeAll()
+		stopHost(h, log)
+		return 1
+	}
+	go srv.Serve(l)
+	log.Info("listening", "addr", l.Addr().String(), "home", r.Home, "live", live.Path)
+
 	<-sig
 	log.Info("stopping (a second signal exits at once)")
 	go func() {
@@ -162,27 +209,30 @@ func run(args []string, stderr io.Writer) int {
 		log.Warn("second signal: exiting now; the next start finishes what was half-done")
 		os.Exit(1)
 	}()
-	if follower != nil {
-		follower.Close()
-	}
-	if peers != nil {
-		peers.Close()
-	}
-	if bc != nil {
-		bc.Close()
-	}
-	return stopHost(h, log)
-}
-
-// stopHost: Stop with the grace; 1 when it ended with an error.
-func stopHost(h *host.Host, log *slog.Logger) int {
 	sctx, scancel := context.WithTimeout(context.Background(), stopGrace)
 	defer scancel()
+	// The stop order: the sockets (the server's Shutdown does not track upgraded connections) and
+	// the followers; the front's waits; the HTTP server; what was started beside the host; the host.
+	svc.Close()
+	h.Front().Stopping()
+	if err := srv.Shutdown(sctx); err != nil {
+		log.Warn("the grace ended with requests in flight; closing their connections", "error", err)
+		srv.Close()
+	}
+	closeAll()
 	if err := h.Stop(sctx); err != nil {
 		log.Error("stopped with an error", "error", err)
 		return 1
 	}
 	return 0
+}
+
+func stopHost(h *host.Host, log *slog.Logger) {
+	sctx, scancel := context.WithTimeout(context.Background(), stopGrace)
+	defer scancel()
+	if err := h.Stop(sctx); err != nil {
+		log.Error("stopped with an error", "error", err)
+	}
 }
 
 // version: as the stock binary's (gohost/cmd/skein/main.go version).

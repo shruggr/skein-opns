@@ -1,6 +1,8 @@
 {
-  "install": ["apps/chain", "apps/overlay", "apps/opns"],
+  "install": ["apps/chain", "apps/overlay", "apps/opns", "apps/signer", "apps/handles", "apps/messagebox"],
   "routes": [
-    {"kind": "read", "path": "/", "prefix": true, "role": "anyone", "handler": "opns.page.get", "root": "www"}
+    {"kind": "read", "path": "/", "prefix": true, "role": "anyone", "handler": "opns.page.get", "root": "www"},
+    {"kind": "read", "path": "/manifest.json", "role": "anyone", "handler": "handles.manifest"},
+    {"kind": "read", "path": "/.well-known/metanet-handles/resolve", "role": "anyone", "handler": "handles.resolve"}
   ]
 }
