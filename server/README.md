@@ -20,25 +20,23 @@ chaintracks service the chain's headers come from; `-arc` and `-arc-events` the 
 the chain holds unproven is sent to and its status stream. No libp2p unless `-p2p-listen` is given.
 
 There is no `create`: the instance is made by signed requests to the HOST INSTANCE (skein
-`docs/HOST.md`, "Making instances"), which a new home's first `run` boots as `host`, beside the chain
-instance `chain`. Both are born unclaimed: the first signed caller of each one's `/kernel/claim` is its
-root.
+`docs/HOST.md`, "Making instances"), which a new home's first `run` boots as `host`. It is born
+unclaimed: the first signed caller of its `/kernel/claim` is its root.
 
 ## Standing it up, in order
 
 1. `skein-opns run -home H -network N -image opns=<image> …`: the first run makes the home (`store/`,
    `master.key`), its chain on network `N` (`main`, `test` or `regtest`: a new home must name it; later
-   runs may leave it out) and the two instances. The image folder is read only when the instance is
+   runs may leave it out) and the host instance. The image folder is read only when the instance is
    made.
-2. With your wallet (for example `1sat authfetch`), claim both instances, `POST
-   http://host.localhost:<port>/kernel/claim` and `POST http://chain.localhost:<port>/kernel/claim` (body
-   dag-cbor `{}`, hex `a0`), then `POST http://host.localhost:<port>/host/create` with `{"handle":
-   "opns", "image": "opns"}`.
+2. With your wallet (for example `1sat authfetch`), claim the host instance, `POST
+   http://host.localhost:<port>/kernel/claim` (body dag-cbor `{}`, hex `a0`), then `POST
+   http://host.localhost:<port>/host/create` with `{"handle": "opns", "image": "opns"}`.
 3. Register the topic and the lookup with the overlay: `POST http://opns.localhost:<port>/overlay/register`
    and `/overlay/registerLookup`, signed by the same wallet (`../deploy/README.md` gives the bodies).
 
-**Root.** Your wallet's key is root of `host` and `chain` (by the claims) and of `opns` (by the create).
-Claim both before the host can be reached by anyone else (`run` listens on 127.0.0.1 by default).
+**Root.** Your wallet's key is root of `host` (by the claim) and of `opns` (by the create).
+Claim `host` before the host can be reached by anyone else (`run` listens on 127.0.0.1 by default).
 
 ## Build and test
 
@@ -54,7 +52,7 @@ SKEIN_OVERLAY_DIR=<skein-overlay> SKEIN_SIGNER_DIR=<skein-signer> SKEIN_MESSAGEB
 
 `TestBinaryOpNS` builds the binary and stands an OpNS host up as `../deploy/README.md` tells an operator,
 against a stand-in chaintracks service and a stand-in Arcade (skein's `gohost/testsupport`): the image
-assembled, both instances claimed, the instance created, the creator root (a second claim and another
+assembled, the host instance claimed, the instance created, the creator root (a second claim and another
 key's registration refused), the topic and the lookup registered; the mainnet genesis and the first mint
 (this repository's `src/fixtures/opns`, their parents proven by test blocks the follower takes) admitted,
 the mint broadcast, the lookup's reads answered (name, mine, the bulk spender), the outpoint route

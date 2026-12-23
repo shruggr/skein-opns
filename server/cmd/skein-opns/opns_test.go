@@ -6,7 +6,7 @@ package main
 // apps/messagebox) and the six apps copied in, the handles app's and the messagebox's config written; the
 // binary run with -image opns=<image>, following a stand-in chaintracks service (-headers) and
 // broadcasting to a stand-in Arcade (-arc, -arc-events), both skein's gohost/testsupport; the host
-// instance and the chain instance claimed and the instance `opns` created by go-sdk's BRC-104 client over
+// instance claimed and the instance `opns` created by go-sdk's BRC-104 client over
 // the test's root key (the creator is root: a second claim and another key's registration are refused);
 // tm_opns and ls_opns registered with the overlay by the hex bodies deploy/README.md gives.
 //
@@ -62,11 +62,10 @@ import (
 	"github.com/shruggr/skein/gohost/testsupport/fixture"
 )
 
-// The handles: the instance the operator creates, and the two the host makes at a new home's first start.
+// The handles: the instance the operator creates, and the one the host makes at a new home's first start.
 const (
-	instance      = "opns"
-	hostInstance  = host.DefaultHostInstance
-	chainInstance = "chain"
+	instance     = "opns"
+	hostInstance = host.DefaultHostInstance
 )
 
 // The registrations' bodies as deploy/README.md gives them (dag-cbor hex): {topic: tm_opns, program:
@@ -236,7 +235,7 @@ func (o *opnsHost) restart(t *testing.T) {
 }
 
 // standUp: the binary built and run with the assembled image in the operator's order (deploy/README.md):
-// the first start (naming the network), the claims of the host instance and the chain instance, the
+// the first start (naming the network), the claim of the host instance, the
 // create, the two registrations. blocks: the transactions the chain proves, one regtest block each.
 func standUp(t *testing.T, blocks ...*transaction.Transaction) *opnsHost {
 	t.Helper()
@@ -279,10 +278,8 @@ func standUp(t *testing.T, blocks ...*transaction.Transaction) *opnsHost {
 	p.listening(t, addr)
 	p.headersAt(t, len(blocks))
 	rc := goClient(o.root, addr)
-	for _, h := range []string{hostInstance, chainInstance} {
-		if st, body := signed(t, rc, addr, "POST", h, "/kernel/claim", "application/octet-stream", claimBody); st != 200 {
-			t.Fatalf("the claim of %s: %d %s\n%s", h, st, body, p.logs())
-		}
+	if st, body := signed(t, rc, addr, "POST", hostInstance, "/kernel/claim", "application/octet-stream", claimBody); st != 200 {
+		t.Fatalf("the claim: %d %s\n%s", st, body, p.logs())
 	}
 	if st, body := signed(t, rc, addr, "POST", hostInstance, "/host/create", "application/json", []byte(fmt.Sprintf(`{"handle":%q,"image":"opns"}`, instance))); st != 200 || !strings.Contains(body, `"running"`) {
 		t.Fatalf("create: %d %s\n%s", st, body, p.logs())
@@ -465,17 +462,14 @@ func madeOrFail(t *testing.T, addr string, p *proc) {
 	}
 }
 
-// creatorIsRoot: after the claims and the create by root — another key's claim of the host instance
-// and of the chain instance finds no claim row (plain 404: the claim removed its own row), and another
-// key's registration at `opns` is refused by the role (plain 403): the image grants no root, the creator
+// creatorIsRoot: after the claim and the create by root — another key's claim of the host instance
+// finds no claim row (plain 404: the claim removed its own row), and another key's registration at `opns` is refused by the role (plain 403): the image grants no root, the creator
 // is root only by the create.
 func creatorIsRoot(t *testing.T, addr string) {
 	t.Helper()
 	oc := goClient(newKey(t), addr)
-	for _, h := range []string{hostInstance, chainInstance} {
-		if st, body, plain := plainAnswer(t, oc, addr, "POST", h, "/kernel/claim", "application/octet-stream", claimBody); !plain || st != 404 || !strings.Contains(body, "ERR_NOT_FOUND") {
-			t.Fatalf("a second claim of %s: %d %s (plain %v)", h, st, body, plain)
-		}
+	if st, body, plain := plainAnswer(t, oc, addr, "POST", hostInstance, "/kernel/claim", "application/octet-stream", claimBody); !plain || st != 404 || !strings.Contains(body, "ERR_NOT_FOUND") {
+		t.Fatalf("a second claim: %d %s (plain %v)", st, body, plain)
 	}
 	b, _ := hex.DecodeString(registerHex)
 	if st, body, plain := plainAnswer(t, oc, addr, "POST", instance, "/overlay/register", "application/octet-stream", b); !plain || st != 403 {

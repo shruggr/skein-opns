@@ -73,7 +73,7 @@ The repositories take each other by local paths: skein's `next` at `../wt-skein-
 4. Copy the binary and `I` next to each other: `~/skein-opns/skein-opns`, `~/skein-opns/image`.
 5. The home needs nothing before the first start. The first start makes `H` (`store/`, and `master.key`,
    mode 0600: every instance's key is derived from it; back it up as a wallet, never copy it anywhere
-   else), the chain on network `main`, and two instances, `host` and `chain`, both unclaimed. Start it
+   else), the chain on network `main`, and one instance, `host`, unclaimed. Start it
    (by hand the first time, or with the unit in section 3):
    ```sh
    ~/skein-opns/skein-opns run -home ~/.skein-opns/mainnet -network main -listen 127.0.0.1:8082 \
@@ -86,16 +86,14 @@ The repositories take each other by local paths: skein's `next` at `../wt-skein-
      status stream; they go together. The callback token is derived from `master.key` (`-arc-token`
      names one instead).
    - No `-p2p-*` flag: no libp2p.
-6. Claim both instances with the operator's wallet, on the box, before anything in front points at the
-   host (the first claimant of each is its root). With 1sat-sdk's CLI wallet (the claim's body is
+6. Claim the host instance with the operator's wallet, on the box, before anything in front points at the
+   host (the first claimant is its root). With 1sat-sdk's CLI wallet (the claim's body is
    dag-cbor `{}`, hex `a0`):
    ```sh
-   1sat authfetch POST http://host.localhost:8082/kernel/claim  --body-hex a0
-   1sat authfetch POST http://chain.localhost:8082/kernel/claim --body-hex a0
+   1sat authfetch POST http://host.localhost:8082/kernel/claim --body-hex a0
    ```
-   Each answer is 200, dag-cbor `{done: {root: <the wallet's key>}}` (printed as hex). Any later claim is
-   refused. The chain instance turns the broadcaster's rejection of a transaction into one signed
-   statement every following instance takes; its root may grant who hands it rejections.
+   The answer is 200, dag-cbor `{done: {root: <the wallet's key>}}` (printed as hex). Any later claim is
+   refused.
 7. Make the instance, with the same wallet:
    ```sh
    1sat authfetch POST http://host.localhost:8082/host/create --body '{"handle":"opns","image":"opns"}'
@@ -103,6 +101,8 @@ The repositories take each other by local paths: skein's `next` at `../wt-skein-
    The answer is 200 `{"handle":"opns","state":"running"}`: the wallet's key is root of `opns`. A client
    names an instance by its host name (`<handle>.localhost`): the wallet's client shakes hands at the
    URL's origin.
+   The instance is born trusting this host's broadcaster to tell it of rejected transactions. One made
+   before the host did that needs the grant of skein's `docs/HOST.md`, "The broadcaster's key".
 8. Register the topic manager and the lookup service with the overlay, with the same wallet. The bodies
    are dag-cbor `{topic: "tm_opns", program: "opns.topic"}` and `{service: "ls_opns", program:
    "opns.lookup"}`:
@@ -195,7 +195,7 @@ home's network; on a home with a chain it must be that chain's (it is). The bina
 SIGTERM (a second signal exits at once).
 
 `server/cmd/skein-opns` `TestBinaryOpNS` and `TestBinaryHandles` stand a host up the same way (the image assembled as in step 3,
-both claims, the create, the two registration bodies above) against a stand-in chaintracks service and a
+the claim, the create, the two registration bodies above) against a stand-in chaintracks service and a
 stand-in Arcade. The first proves the genesis and the first mint admitted, the mint broadcast, both reads and
 the page served at the root (a stand-in `www`); the second a name's registration, its certificate, its messages
 and what `resolve` answers as the name moves.

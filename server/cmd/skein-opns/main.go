@@ -9,9 +9,9 @@
 //	skein-opns version                         what this binary is
 //
 // The instance is made by signed requests to the host instance (skein docs/HOST.md, "Making
-// instances"), which a new home's first start boots (`host`, beside the chain instance `chain`; both
-// born unclaimed): run with -image opns=<image>, then, with the operator's wallet, claim both (POST
-// http://host.localhost:<port>/kernel/claim, POST http://chain.localhost:<port>/kernel/claim) and ask
+// instances"), which a new home's first start boots (`host`, born
+// unclaimed): run with -image opns=<image>, then, with the operator's wallet, claim it (POST
+// http://host.localhost:<port>/kernel/claim) and ask
 // POST /host/create {"handle": "opns", "image": "opns"}. The key that signed the create is root of the
 // instance; root registers tm_opns and ls_opns with the overlay (deploy/README.md).
 package main
@@ -45,7 +45,7 @@ const stopGrace = 10 * time.Second
 const usage = `usage:
   skein-opns run [-home DIR] [flags]           serve this home (skein-opns run -h for the flags)
   skein-opns version                           print what this binary is
-make the instance: run with -image opns=<folder>, claim the host instance and the chain instance, and
+make the instance: run with -image opns=<folder>, claim the host instance, and
 POST /host/create {"handle": "opns", "image": "opns"} to the host instance with a wallet
 (http://host.localhost:<port>); then register tm_opns and ls_opns (deploy/README.md)
 `
