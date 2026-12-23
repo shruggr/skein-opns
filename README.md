@@ -1,13 +1,14 @@
 # skein-opns
 
-OpNS on skein next: the app `opns` (0.5.0), a topic manager and a lookup service that skein-overlay's
+OpNS on skein next. The app `handles` (0.1.0, `handles/`) registers a name as a handle of the site. The app
+`opns` (0.6.0) is a topic manager and a lookup service that skein-overlay's
 overlay app runs, and the page that reads them, for the one mainnet OpNS tree (genesis
 `58b7558ea379f24266c7e2f5fe321992ad9a724fd7a87423ba412677179ccb25_0`): the mint tree, and every name
 it mints followed from its mint forward.
 
 LOCAL ONLY on `next`: no remote; skein-overlay is a path dependency (`../wt-skein-overlay-next`).
 
-## The app
+## The app `opns`
 
 An instance installs the chain app, the overlay app (unchanged) and this app. Root registers the
 programs with the overlay as `<app>.<program>`:
@@ -82,17 +83,52 @@ programs with the overlay as `<app>.<program>`:
   opns.page.get, root: www}`; the image puts the page at the instance's root with the same row at `/`.
   The page is 1sat-name's `frontend` built (`bun run build`: relative base, hash routes), copied into
   `www` of the install (`deploy/README.md` step 3); the overlay's exact rows win over the root row.
-- `src/bind.zig`: the published profile (PushDrop bind) reader and its check, for the registration
-  piece; the lookup does not run it.
+- **`profile`** (`src/profile.zig`, with `src/bind.zig`, the published profile's reader and check). One
+  function for another app of the instance to call, `opns.profile.published {outpoint: "<txid hex>.<vout>"}`: null
+  when no name output admitted in the topic is there (never submitted, no name, rolled back); else `{name,
+  profile}`, `profile` the published `{identity: 33 bytes, domain, name?, avatar?}` checked against the coin the
+  name's satoshi came from, or null (a mint's output, a plain transfer, a profile that fails the check). It
+  writes nothing and says nothing of where the name is now.
 - `src/contract.zig`: the tree's constants (genesis, difficulty, contract prefix) and the decoder.
 - `src/fixtures/opns/`: 33 mainnet transactions (see its `SOURCE`); `src/fixtures/ordlock/`: the
-  OrdLock v2 listing vector.
+  OrdLock v2 listing vector; `src/fixtures/handles/`: a mint paid to a published test key (its `SOURCE`).
+
+## The app `handles`
+
+The owner publishes the name's profile on chain (its identity key and the site's domain, signed), submits the
+transaction to the overlay, and one unsigned request has the instance host the key and certify the handle.
+It installs beside `opns` and the signer app.
+
+- **`POST /handles/register {outpoint: "<txid hex>.<vout>"}`**, anyone. The output must be a name's, admitted
+  (404 `ERR_NOT_ADMITTED`), where the name is now (409 `ERR_NOT_CURRENT`), with a valid profile (422
+  `ERR_NO_PROFILE`) for this site's domain, whatever the case (422 `ERR_OTHER_DOMAIN`); a body that names no
+  outpoint is 400 `ERR_INVALID_REGISTRATION`. Asked by the check and again in each of the two steps. The answer,
+  200 `{certificate, keyringForSubject}`: the BRC-169 handle certificate, the instance's identity key its
+  certifier, the published key its subject, the published output its revocation outpoint; the fields encrypted
+  for the subject. One certificate per output: asked again, the same answer.
+- **Its facts**, stated together in the last step:
+  - `handles/key/<key hex>`: THE KEY (33 bytes; the type `bin/key.wasm`, `handles/src/key.zig`) while it is
+    hosted, ZEROS (the zero hash) when it is not, as `chain/tx/<txid>` is the transaction or zeros. A reader
+    takes zeros as not hosted. Nothing states zeros yet. The messagebox reads it.
+  - `handles/cert/<name>`: the certificate as anyone reads it (the fields plain). It names the key.
+- **`handles.resolve`** (the image's row `/.well-known/metanet-handles/resolve?handle=`, BRC-169 5.2): the LATEST
+  certificate stated for the name, 200 while its revocation outpoint is where the name is now; 410
+  `handle-revoked` once the name left it, until the new output is registered; 404 `handle-not-found`; 400
+  `malformed-handle`. The certificate's history is not read here: when a later owner's registered publish is
+  rolled back, the earlier owner registers again (`deploy/README.md`, "A registration by hand", says how the
+  identical request is answered).
+- **`handles.manifest`** (the image's row `/manifest.json`): the page's manifest with `metanet.trust` (the
+  certifier) and `metanet.handles` (`version`, `resolve`, `messagebox`, and `domain`, which the page reads).
+- **`config.handles`**: `domain` (required, no default), `origin`, `messagebox`, `name`, `note`, `icon`.
+- The certificate's making (`handles/src/issue.zig`) and the resolver's query reading are copied from
+  skein-onboard.
 
 ## The host
 
 `server/` is the OpNS host, the binary `skein-opns`: skein's host with the stock `skein run` flags and
-nothing of its own (`server/README.md`). `image/` is the template of its one image, `opns`: skein's default
-rows, installing `apps/chain`, `apps/overlay` and `apps/opns`, and one row of its own, the page at `/`. `deploy/README.md` assembles the image,
+the messagebox's live channel (`server/README.md`). `image/` is the template of its one image, `opns`: skein's default
+rows, installing `apps/chain`, `apps/overlay`, `apps/opns`, `apps/signer`, `apps/handles` and
+`apps/messagebox`, and three rows of its own: the page at `/`, the manifest and the resolver. `deploy/README.md` assembles the image,
 starts the binary, and makes and registers the instance. The public front (TLS, the host name) is the
 operator's.
 
@@ -101,9 +137,9 @@ operator's.
 Zig 0.16.0 (`mise.toml`).
 
 ```
-zig build bin    # bin/{topic,lookup,page}.wasm (committed; reproducible)
+zig build bin    # bin/{topic,lookup,page,profile}.wasm, handles/bin/{handles,key}.wasm (committed; reproducible)
 zig build test   # the native tests over the fixtures
-zig build dist   # zig-out/dist/opns/: etc/app.json and bin/*.wasm, the install folder
+zig build dist   # zig-out/dist/{opns,handles}/: etc/app.json and bin/*.wasm, the install folders
 ```
 
 The host: `cd server && go build -o skein-opns ./cmd/skein-opns` (`server/README.md`: its test).

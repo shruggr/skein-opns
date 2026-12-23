@@ -1,0 +1,12 @@
+Two transactions made here once by mint.ts (this folder; how to run it is in its header), NOT mainnet's:
+
+  0699905b86b71b6f3ff1ea99476c831af369382b685cd3faa0bdf7d3c5266ebf  the mint of the name `sa` from the mine `s`
+                                                                    (../opns 935e2a47… output 1), its proof of
+                                                                    work and its covenant unlock real; output 2,
+                                                                    the name, pays the test key
+  1338fbe4ee7c615d6b67f5036fe0677fc4267c083e12624b39c7e558b482795c  its funding, from nowhere (a test proves it
+                                                                    with a block of its own)
+
+The TEST KEY is published: the byte 0x11, 32 times. It must never hold anything. The mint was never broadcast,
+and cannot be: the mine it spends was spent on mainnet. For server/cmd/skein-opns TestBinaryHandles, which needs a
+name whose key it holds.

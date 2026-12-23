@@ -6,11 +6,14 @@ repository's template `../image/etc`:
 - `routes.json`: skein's default kernel rows (`images/default/etc/routes.json`): root's kernel operations
   (door `kernel.brc104`), the claim row, and the session handshake row (`POST /.well-known/auth`, role
   `anyone`, `kernel.session`).
-- `apps.json`: three installs, folders INSIDE the image: `apps/chain` (the chain app, skein-chain),
-  `apps/overlay` (the overlay app, skein-overlay) and `apps/opns` (this repository's app). The chain app
-  comes first: the overlay's submit row names its check `chain.beef`. One row of the image's own: the
-  page at the instance's root, `{kind: read, path: /, prefix: true, role: anyone, handler:
-  opns.page.get, root: www}` (the overlay's exact rows win over it).
+- `apps.json`: six installs, folders INSIDE the image: `apps/chain` (the chain app, skein-chain),
+  `apps/overlay` (the overlay app, skein-overlay), `apps/opns` (this repository's app), `apps/signer` (the
+  signer app, skein-signer: the instance's key work), `apps/handles` (this repository's second app: a
+  name's registration) and `apps/messagebox` (skein-messagebox). The chain app comes first: the
+  overlay's submit row names its check `chain.beef`. Three rows of the image's own: the page at the
+  instance's root, `{kind: read, path: /, prefix: true, role: anyone, handler: opns.page.get, root: www}`
+  (every exact row wins over it), `/manifest.json` (`handles.manifest`: the page's own manifest with
+  `metanet.trust` and `metanet.handles` set) and `/.well-known/metanet-handles/resolve` (`handles.resolve`).
 - No `etc/config.json`: the image grants nothing, and no `root`.
 
 The values below are mainnet's on the operator's server. `P` is the listen port (`8082` below), `I` the
@@ -20,13 +23,15 @@ image folder, `H` the home.
 
 The repositories take each other by local paths: skein's `next` at `../wt-skein-next`, skein-sdk's at
 `../wt-skein-sdk-next`, skein-overlay's at `../wt-skein-overlay-next`, skein-chain's at
-`../wt-skein-chain-next`, all beside this repository.
+`../wt-skein-chain-next`, skein-messagebox's (the binary's live channel, and the app) at
+`../wt-skein-messagebox-next`, all beside this repository.
 
-1. The three apps, each its repository's install folder (`zig-out/dist/<app>`):
+1. The apps, each its repository's install folder (`zig-out/dist/<app>`):
    ```sh
    (cd <skein-chain>   && zig build dist)    # zig-out/dist/chain
    (cd <skein-overlay> && zig build dist)    # zig-out/dist/overlay
-   zig build dist                            # here: zig-out/dist/opns
+   (cd <skein-messagebox> && zig build dist) # zig-out/dist/messagebox (0.4.1 or later: it reads zeros)
+   zig build dist                            # here: zig-out/dist/opns and zig-out/dist/handles
    ```
    The page, 1sat-name's `frontend` (Bun), built to its `dist/`:
    ```sh
@@ -37,17 +42,31 @@ The repositories take each other by local paths: skein's `next` at `../wt-skein-
    cd server && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o skein-opns ./cmd/skein-opns
    ./skein-opns version
    ```
-3. The image `I`:
+3. The image `I`, `D` the domain the site registers handles for (the part after `@`):
    ```sh
    cp -r image I
    mkdir -p I/apps
    cp -r <skein-chain>/zig-out/dist/chain     I/apps/chain
    cp -r <skein-overlay>/zig-out/dist/overlay I/apps/overlay
    cp -r zig-out/dist/opns                    I/apps/opns
+   cp -r zig-out/dist/handles                 I/apps/handles
+   cp -r <skein-messagebox>/zig-out/dist/messagebox I/apps/messagebox
+   mkdir I/apps/signer && cp -r <skein-signer>/etc <skein-signer>/bin I/apps/signer/
+   jq --arg d "$D" '.config.handles.domain = $d' zig-out/dist/handles/etc/app.json > I/apps/handles/etc/app.json
+   jq '.config.messagebox.hosted = "handles/key"' <skein-messagebox>/zig-out/dist/messagebox/etc/app.json \
+     > I/apps/messagebox/etc/app.json
    mkdir -p I/apps/opns/www && cp -r <1sat-name>/frontend/dist/. I/apps/opns/www/
    ```
-   No file of the three app repositories is edited. The copies are real files (the host refuses symbolic
-   links inside an image). Nothing key-derived is written.
+   The signer app has no dist step: its repository's `etc/` and `bin/` are the app. No file of the app
+   repositories is edited: the two configurations are written into the image's copies. The copies are real
+   files (the host refuses symbolic links inside an image). Nothing key-derived is written.
+   - `config.handles.domain` is required: without it a registration, a resolution and the manifest answer
+     an error (500). Others resolve `name@D` through `https://D/manifest.json`, so `D` must reach this
+     instance (step 10). Optional beside it: `origin` (the instance's public URL, default `https://D`),
+     `messagebox` (default `<origin>/messagebox`), and `name`, `note`, `icon` for the manifest's
+     `metanet.trust`.
+   - `config.messagebox.hosted`: the fact whose presence hosts a key, `handles/key/<key hex>`: the key itself
+     while it is hosted, zeros when it is not.
 
 ## 2. On the server
 
@@ -94,20 +113,65 @@ The repositories take each other by local paths: skein's `next` at `../wt-skein-
      --body-hex a26770726f6772616d6b6f706e732e6c6f6f6b75706773657276696365676c735f6f706e73
    ```
    Each answer is 200, dag-cbor `{fn, result: {…, active: true}}`. A registration is a fact of the
-   instance: it is made once, and a restart keeps it.
+   instance: it is made once, and a restart keeps it. These two are all that is registered by hand: the
+   signer, handles and messagebox apps need none (their rows and the handles app's approval at the signer
+   come with the install). A claim or a create makes no registration.
 9. Check it:
    ```sh
    curl -s http://127.0.0.1:8082/@opns/overlay/listTopicManagers
    curl -s -X POST -H 'content-type: application/json' http://127.0.0.1:8082/@opns/overlay/lookup \
      -d '{"service":"ls_opns","query":{"type":"mine","name":"b"}}'
    curl -s http://127.0.0.1:8082/@opns/
+   curl -s http://127.0.0.1:8082/@opns/manifest.json
+   curl -s 'http://127.0.0.1:8082/@opns/.well-known/metanet-handles/resolve?handle=nobody'
    ```
-   The first lists `tm_opns`. The third answers the page (its `index.html`). The second answers `{"type":"output-list","outputs":[]}` until the tree is
+   The fourth's `metanet.handles.domain` is `D` and its `metanet.trust.publicKey` the instance's identity key
+   (`identity` in `/@opns/.well-known/skein`), the certifier. The fifth answers 404 `handle-not-found`. The
+   first lists `tm_opns`. The third answers the page (its `index.html`). The second answers `{"type":"output-list","outputs":[]}` until the tree is
    populated: the instance holds nothing until the genesis and the mints are submitted to
    `POST /overlay/submit` (header `x-topics: tm_opns`, body a BEEF).
 10. The front is the operator's: TLS for the public host name to `127.0.0.1:8082`, the `Host` header kept.
     A host name whose first label is `opns` reaches the instance; another name needs
-    `-host-name <name>=opns` on the run. A path `/@<handle>/…` names any instance whatever the host name.
+    `-host-name <name>=opns` on the run (so `-host-name D=opns` when `D` itself points here). A path `/@<handle>/…` names any instance whatever the host name.
+    The messagebox's live channel is Socket.IO at `/socket.io/` on the same listener, long-polling first,
+    then a WebSocket: the front must pass the upgrade and not time out an idle socket.
+
+### An instance made from an earlier image
+
+A new image changes nothing in an instance by itself. Start the new binary on the same home, then `skein
+update -new <new image> -old <the image before>` (skein's `docs/HOST.md`) writes the requests that bring the
+instance to it, which root sends. Its overlay registrations stand.
+
+### A registration by hand
+
+With 1sat-sdk's CLI wallet holding the name; `R` is the instance's root URL (on the box
+`http://opns.localhost:8082`), `D` the configured domain:
+
+```sh
+1sat opns lookup                                                                # the name's id
+1sat opns register --id <id> --domain D --opns-overlay R --yes --json           # → txid; overlay.admitted [0]
+curl -s -X POST R/handles/register -H 'content-type: application/json' \
+     -d '{"outpoint":"<txid>.0"}' > answer.json                                  # 200
+1sat wallet acquire-certificate "$(jq -c '{acquisitionProtocol:"direct", type:.certificate.type,
+     serialNumber:.certificate.serialNumber, certifier:.certificate.certifier,
+     revocationOutpoint:.certificate.revocationOutpoint, fields:.certificate.fields,
+     signature:.certificate.signature, keyringRevealer:"certifier",
+     keyringForSubject:.keyringForSubject}' answer.json)"
+1sat wallet list-certificates --types 'XgCFdUfxEcI+3xtDjsIuSAjMl5EwzCUjsQc45ds1lC8=' --json
+curl -s 'R/.well-known/metanet-handles/resolve?handle=<name>'                    # 200
+1sat opns deregister --id <the new id> --opns-overlay R --yes                   # then resolve: 410
+```
+
+- `curl`, not `1sat authfetch`: the row takes no session, so its answer is unsigned.
+- Look the id up again before `deregister` (each publish moves the name).
+- A refusal says why: 400 (no outpoint in the body), 404 (submit the transaction to the overlay first), 409
+  (the name has moved on), 422 (no valid profile there, or one for another domain).
+- **The identical request runs once.** The kernel names a request's thread by its content, so the same bytes
+  again get the first answer, whatever it was, and nothing runs. A refusal of the CHECK starts no thread and
+  is asked afresh. This matters in one case: a later owner's registered publish was rejected by the network,
+  the name is back at your output, and `resolve` answers 410 because the latest certificate is the other's.
+  The identical request answers your certificate and leaves the 410; a request that differs in any byte (a
+  space in the body) is a new thread and states your certificate again: 200.
 
 ## 3. A systemd user unit
 
@@ -132,7 +196,8 @@ WantedBy=default.target
 home's network; on a home with a chain it must be that chain's (it is). The binary stops cleanly on
 SIGTERM (a second signal exits at once).
 
-`server/cmd/skein-opns` `TestBinaryOpNS` stands a host up the same way (the image assembled as in step 3,
+`server/cmd/skein-opns` `TestBinaryOpNS` and `TestBinaryHandles` stand a host up the same way (the image assembled as in step 3,
 both claims, the create, the two registration bodies above) against a stand-in chaintracks service and a
-stand-in Arcade, and proves the genesis and the first mint admitted, the mint broadcast, both reads and
-the page served at the root (a stand-in `www`).
+stand-in Arcade. The first proves the genesis and the first mint admitted, the mint broadcast, both reads and
+the page served at the root (a stand-in `www`); the second a name's registration, its certificate, its messages
+and what `resolve` answers as the name moves.

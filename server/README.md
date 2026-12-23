@@ -1,9 +1,12 @@
 # skein-opns
 
-The OpNS host as one program: the skein host (skein's `gohost/host`) with the stock `skein run` flags and
-nothing of its own. The OpNS instance runs three apps from one image (`../image`, assembled as
-`../deploy/README.md` says): the chain app (skein-chain), the overlay app (skein-overlay) and the OpNS
-app `opns` (this repository: the topic manager `tm_opns`, the lookup service `ls_opns`).
+The OpNS host as one program: the skein host (skein's `gohost/host`) with the stock `skein run` flags and one
+service beside its front, skein-messagebox's live channel (`server/live`, Socket.IO at `/socket.io/`: what
+the stock message-box client gets new deliveries from), wired as the 1sat accounts host wires it. The OpNS
+instance runs six apps from one image (`../image`, assembled as `../deploy/README.md` says): the chain app
+(skein-chain), the overlay app (skein-overlay), the OpNS app `opns` (this repository: the topic manager
+`tm_opns`, the lookup service `ls_opns`), the signer app (skein-signer), the app `handles` (this repository:
+a name's registration) and the messagebox app (skein-messagebox).
 
 ```
 skein-opns run [-home DIR] [-network N] [-listen ADDR] [-headers URL] [-arc URL -arc-events URL] [-image NAME=FOLDER …] [flags]
@@ -39,13 +42,14 @@ Claim both before the host can be reached by anyone else (`run` listens on 127.0
 
 ## Build and test
 
-The module takes skein's `gohost` by a local `replace` line (`../../wt-skein-next/gohost`): nothing of
-skein next is published.
+The module takes skein's `gohost` and skein-messagebox's `server` by local `replace` lines
+(`../../wt-skein-next/gohost`, `../../wt-skein-messagebox-next/server`): nothing of skein next is published.
 
 ```sh
 go build ./...                                   # CGO_ENABLED=0 builds
 go vet ./...
-SKEIN_OVERLAY_DIR=<skein-overlay> go test -count=1 -timeout 20m ./...
+SKEIN_OVERLAY_DIR=<skein-overlay> SKEIN_SIGNER_DIR=<skein-signer> SKEIN_MESSAGEBOX_DIR=<skein-messagebox> \
+  go test -count=1 -timeout 20m ./...
 ```
 
 `TestBinaryOpNS` builds the binary and stands an OpNS host up as `../deploy/README.md` tells an operator,
@@ -56,6 +60,14 @@ key's registration refused), the topic and the lookup registered; the mainnet ge
 the mint broadcast, the lookup's reads answered (name, mine, the bulk spender), the outpoint route
 `GET /opns/output/<outpoint>` answered (the origin's `{name, origin}`, a mine's 404); a restart and the
 reads again; the facts counted in the home.
-It needs `SKEIN_OVERLAY_DIR` (a skein-overlay folder; unset: skipped), and this repository's
-`zig-out/dist/opns` (`zig build dist`). The chain app is `SKEIN_CHAIN_DIR` when set, else skein's
+
+`TestBinaryHandles` stands the same host up and walks a registration with a name whose test key it holds
+(`../src/fixtures/handles`): every refusal; the certificate and its revocation outpoint verified and
+decrypted by go-sdk; the same request again; a message accepted, listed and pushed over the live channel, one
+to a key not hosted refused; an edited profile, a transfer to another owner, a rejected publish, each with
+what `resolve` answers; a restart; the facts counted in the home.
+
+Both need `SKEIN_OVERLAY_DIR` (a skein-overlay folder), `SKEIN_SIGNER_DIR` (a skein-signer folder) and
+`SKEIN_MESSAGEBOX_DIR` (a skein-messagebox folder with `zig-out/dist/messagebox`) (one unset: skipped), and this
+repository's `zig-out/dist/opns` and `zig-out/dist/handles` (`zig build dist`). The chain app is `SKEIN_CHAIN_DIR` when set, else skein's
 committed copy.

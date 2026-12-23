@@ -2,7 +2,8 @@ package main
 
 // THE PROOF of the binary, against the BUILT skein-opns (CGO_ENABLED=0), standing an OpNS host up the way
 // deploy/README.md tells an operator: the image assembled from this repository's template image/etc
-// (skein's default rows; installs apps/chain, apps/overlay, apps/opns) and the three apps copied in; the
+// (skein's default rows; installs apps/chain, apps/overlay, apps/opns, apps/signer, apps/handles,
+// apps/messagebox) and the six apps copied in, the handles app's and the messagebox's config written; the
 // binary run with -image opns=<image>, following a stand-in chaintracks service (-headers) and
 // broadcasting to a stand-in Arcade (-arc, -arc-events), both skein's gohost/testsupport; the host
 // instance and the chain instance claimed and the instance `opns` created by go-sdk's BRC-104 client over
@@ -20,13 +21,16 @@ package main
 //
 // Variables (unset: SKIPPED naming it; set but unusable: FAILED):
 //   SKEIN_OVERLAY_DIR: a skein-overlay folder (etc/app.json, bin/overlay.wasm, bin/beef.wasm).
+//   SKEIN_SIGNER_DIR: a skein-signer folder (etc/app.json, bin/signer.wasm).
+//   SKEIN_MESSAGEBOX_DIR: a skein-messagebox folder with zig-out/dist/messagebox.
 //   SKEIN_CHAIN_DIR (optional): a skein-chain folder; unset, skein's committed copy of the chain app.
-// This repository must hold zig-out/dist/opns (zig build dist): else FAILED naming the command.
+// This repository must hold zig-out/dist/{opns,handles} (zig build dist): else FAILED naming the command.
 
 import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -95,7 +99,13 @@ func repoRoot(t *testing.T) string {
 // fixtureTx: a mainnet transaction of this repository's src/fixtures/opns.
 func fixtureTx(t *testing.T, txid string) *transaction.Transaction {
 	t.Helper()
-	b, err := os.ReadFile(filepath.Join(repoRoot(t), "src", "fixtures", "opns", txid+".hex"))
+	return fixtureIn(t, "opns", txid)
+}
+
+// fixtureIn: a transaction of this repository's src/fixtures/<folder>.
+func fixtureIn(t *testing.T, folder, txid string) *transaction.Transaction {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(repoRoot(t), "src", "fixtures", folder, txid+".hex"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,27 +116,31 @@ func fixtureTx(t *testing.T, txid string) *transaction.Transaction {
 	return tx
 }
 
+// The configuration step 3 of deploy/README.md writes into the image's copies: the site's domain, and
+// the fact the messagebox reads a hosted key from.
+const (
+	domain = "x.test"
+	hosted = "handles/key"
+)
+
 // assembleImage: the image folder img as deploy/README.md tells an operator to assemble it: a copy of
-// the template image/ (etc/routes.json, etc/apps.json), the chain app's etc/ and bin/ as apps/chain, the
-// overlay app as apps/overlay, this repository's zig-out/dist/opns as apps/opns, and the page in
-// apps/opns/www (here a stand-in, standInPage, for 1sat-name's built frontend); real files only (the
-// boot refuses symbolic links).
-func assembleImage(t *testing.T, img, chain, overlay, opns string) {
+// the template image/ (etc/routes.json, etc/apps.json), each app's etc/ and bin/ as apps/<app>, the two
+// configurations written into the copies, and the page in apps/opns/www (here a stand-in, standInPage, for
+// 1sat-name's built frontend); real files only (the boot refuses symbolic links).
+func assembleImage(t *testing.T, img string, apps map[string]string) {
 	t.Helper()
 	if err := os.CopyFS(img, os.DirFS(filepath.Join(repoRoot(t), "image"))); err != nil {
 		t.Fatal(err)
 	}
-	for _, d := range []string{"etc", "bin"} {
-		if err := os.CopyFS(filepath.Join(img, "apps", "chain", d), os.DirFS(filepath.Join(chain, d))); err != nil {
-			t.Fatal(err)
+	for name, from := range apps {
+		for _, d := range []string{"etc", "bin"} {
+			if err := os.CopyFS(filepath.Join(img, "apps", name, d), os.DirFS(filepath.Join(from, d))); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
-	if err := os.CopyFS(filepath.Join(img, "apps", "overlay"), os.DirFS(overlay)); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.CopyFS(filepath.Join(img, "apps", "opns"), os.DirFS(opns)); err != nil {
-		t.Fatal(err)
-	}
+	configure(t, filepath.Join(img, "apps", "handles"), "handles", map[string]any{"domain": domain, "name": "X"})
+	configure(t, filepath.Join(img, "apps", "messagebox"), "messagebox", map[string]any{"hosted": hosted})
 	for name, body := range standInPage {
 		f := filepath.Join(img, "apps", "opns", "www", filepath.FromSlash(name))
 		if err := os.MkdirAll(filepath.Dir(f), 0o755); err != nil {
@@ -138,17 +152,46 @@ func assembleImage(t *testing.T, img, chain, overlay, opns string) {
 	}
 }
 
-// standInPage: the stand-in for the built page in apps/opns/www (path under www → bytes).
-var standInPage = map[string]string{
-	"index.html":  `<!doctype html><title>1sat.name</title><script type="module" src="./assets/a.js"></script>`,
-	"assets/a.js": `console.log("1sat.name")`,
+// configure: members set in config.<key> of an app copy's etc/app.json (the README's jq lines).
+func configure(t *testing.T, app, key string, set map[string]any) {
+	t.Helper()
+	f := filepath.Join(app, "etc", "app.json")
+	b, err := os.ReadFile(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatal(err)
+	}
+	c, _ := m["config"].(map[string]any)
+	section, _ := c[key].(map[string]any)
+	if section == nil {
+		t.Fatalf("%s: no config.%s", f, key)
+	}
+	for k, v := range set {
+		section[k] = v
+	}
+	if b, err = json.MarshalIndent(m, "", "  "); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
 }
 
-// opnsDist: this repository's zig-out/dist/opns — or FAIL naming the command.
-func opnsDist(t *testing.T) string {
+// standInPage: the stand-in for the built page in apps/opns/www (path under www → bytes).
+var standInPage = map[string]string{
+	"index.html":    `<!doctype html><title>1sat.name</title><script type="module" src="./assets/a.js"></script>`,
+	"assets/a.js":   `console.log("1sat.name")`,
+	"manifest.json": `{"name":"1Sat.name","metanet":{"groupPermissions":{"description":"the page's"}}}`,
+}
+
+// distOf: this repository's zig-out/dist/<app> — or FAIL naming the command.
+func distOf(t *testing.T, app string, want ...string) string {
 	t.Helper()
-	dist := filepath.Join(repoRoot(t), "zig-out", "dist", "opns")
-	for _, f := range []string{"etc/app.json", "bin/topic.wasm", "bin/lookup.wasm", "bin/page.wasm"} {
+	dist := filepath.Join(repoRoot(t), "zig-out", "dist", app)
+	for _, f := range append([]string{"etc/app.json"}, want...) {
 		if _, err := os.Stat(filepath.Join(dist, f)); err != nil {
 			t.Fatalf("no %s in %s: run `zig build dist` there: %v", f, dist, err)
 		}
@@ -156,10 +199,48 @@ func opnsDist(t *testing.T) string {
 	return dist
 }
 
-func TestBinaryOpNS(t *testing.T) {
-	overlay := apptest.Overlay(t) // SKEIN_OVERLAY_DIR, or skip / fail
-	dist := opnsDist(t)
+// sixApps: the image's apps by name, each an install folder — or skip / fail (the header's variables).
+func sixApps(t *testing.T) map[string]string {
+	t.Helper()
+	overlay, signer := apptest.Overlay(t), apptest.Signer(t)
+	mb := os.Getenv("SKEIN_MESSAGEBOX_DIR")
+	if mb == "" {
+		t.Skip("SKEIN_MESSAGEBOX_DIR is not set: set it to a skein-messagebox folder with zig-out/dist/messagebox to run this test")
+	}
+	mb = filepath.Join(mb, "zig-out", "dist", "messagebox")
+	if _, err := os.Stat(filepath.Join(mb, "bin", "messagebox.wasm")); err != nil {
+		t.Fatalf("SKEIN_MESSAGEBOX_DIR: run `zig build dist` there: %v", err)
+	}
+	return map[string]string{
+		"chain": fixture.Chain(), "overlay": overlay, "signer": signer, "messagebox": mb,
+		"opns":    distOf(t, "opns", "bin/topic.wasm", "bin/lookup.wasm", "bin/page.wasm", "bin/profile.wasm"),
+		"handles": distOf(t, "handles", "bin/handles.wasm", "bin/key.wasm"),
+	}
+}
 
+// opnsHost: a host stood up as deploy/README.md says, running.
+type opnsHost struct {
+	*proc
+	bin, home, addr string
+	runArgs         []string // without -network: a later start's
+	arc             *arctest.Arcade
+	root            *ec.PrivateKey
+}
+
+// restart: a stop and a start on the same home (its chain names the network).
+func (o *opnsHost) restart(t *testing.T) {
+	t.Helper()
+	o.stop(t)
+	o.proc = start(t, o.bin, o.runArgs...)
+	o.listening(t, o.addr)
+}
+
+// standUp: the binary built and run with the assembled image in the operator's order (deploy/README.md):
+// the first start (naming the network), the claims of the host instance and the chain instance, the
+// create, the two registrations. blocks: the transactions the chain proves, one regtest block each.
+func standUp(t *testing.T, blocks ...*transaction.Transaction) *opnsHost {
+	t.Helper()
+	apps := sixApps(t)
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "skein-opns")
 	build := exec.Command("go", "build", "-o", bin, ".")
@@ -172,16 +253,16 @@ func TestBinaryOpNS(t *testing.T) {
 		t.Fatalf("version: %v %s", err, out)
 	}
 
-	// The chain the follower reads: the genesis and the funding, each in a regtest block of its own.
-	g, f, m := fixtureTx(t, genesisTxid), fixtureTx(t, fundingTxid), fixtureTx(t, mintTxid)
+	// The chain the follower reads.
 	c := chaintest.New(t)
 	tracks := chaintest.NewTracks(t)
-	tracks.Put(1, c.Mine(g))
-	tracks.Put(2, c.Mine(f))
+	for i, tx := range blocks {
+		tracks.Put(uint32(i+1), c.Mine(tx))
+	}
 	arc := arctest.New(t)
 
 	img := filepath.Join(dir, "image")
-	assembleImage(t, img, fixture.Chain(), overlay, dist)
+	assembleImage(t, img, apps)
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -189,17 +270,15 @@ func TestBinaryOpNS(t *testing.T) {
 	}
 	addr := ln.Addr().String()
 	ln.Close()
-	home := filepath.Join(dir, "home")
-	runArgs := []string{"run", "-home", home, "-listen", addr, "-headers", tracks.URL(),
+	o := &opnsHost{bin: bin, home: filepath.Join(dir, "home"), addr: addr, arc: arc, root: newKey(t)}
+	o.runArgs = []string{"run", "-home", o.home, "-listen", addr, "-headers", tracks.URL(),
 		"-arc", arc.API.URL, "-arc-events", arc.Events.URL, "-image", "opns=" + img}
 
-	// The operator's order (deploy/README.md): the first start (naming the network), the claims of the
-	// host instance and the chain instance, the create, the registrations.
-	p := start(t, bin, append(runArgs, "-network", "regtest")...)
+	p := start(t, bin, append(o.runArgs, "-network", "regtest")...)
+	o.proc = p
 	p.listening(t, addr)
-	p.headersAt(t, 2)
-	root := newKey(t)
-	rc := goClient(root, addr)
+	p.headersAt(t, len(blocks))
+	rc := goClient(o.root, addr)
 	for _, h := range []string{hostInstance, chainInstance} {
 		if st, body := signed(t, rc, addr, "POST", h, "/kernel/claim", "application/octet-stream", claimBody); st != 200 {
 			t.Fatalf("the claim of %s: %d %s\n%s", h, st, body, p.logs())
@@ -220,6 +299,14 @@ func TestBinaryOpNS(t *testing.T) {
 			t.Fatalf("%s: %d %x\n%s", apptest.OpnsRegistrations[i].Path, st, body, p.logs())
 		}
 	}
+	return o
+}
+
+func TestBinaryOpNS(t *testing.T) {
+	// The genesis and the funding, each in a regtest block of its own.
+	g, f, m := fixtureTx(t, genesisTxid), fixtureTx(t, fundingTxid), fixtureTx(t, mintTxid)
+	p := standUp(t, g, f)
+	addr, home, arc := p.addr, p.home, p.arc
 
 	// The genesis, proven; the first mint, unproven, its parents proven: the chain runs its covenant.
 	if st, body := submit(t, addr, chaintest.BEEF(t, g)); st != 200 || body != `{"tm_opns":{"outputsToAdmit":[0],"coinsToRetain":[],"coinsRemoved":[]}}` {
@@ -247,9 +334,7 @@ func TestBinaryOpNS(t *testing.T) {
 		}
 	}
 	reads(t, addr)
-	p.stop(t)
-	p = start(t, bin, runArgs...) // the home's chain names the network
-	p.listening(t, addr)
+	p.restart(t)
 	reads(t, addr)
 	p.stop(t)
 

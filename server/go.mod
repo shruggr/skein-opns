@@ -3,6 +3,7 @@ module github.com/shruggr/skein-opns/server
 go 1.27.4
 
 require (
+	github.com/bsv-blockchain/go-message-box-server v1.8.0
 	github.com/bsv-blockchain/go-sdk v1.7.10
 	github.com/shruggr/skein-messagebox/server v0.0.0
 	github.com/shruggr/skein/gohost v0.0.0
@@ -19,7 +20,6 @@ require (
 	github.com/benbjohnson/clock v1.3.5 // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/bsv-blockchain/go-chaintracks v1.4.8 // indirect
-	github.com/bsv-blockchain/go-message-box-server v1.8.0 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/cockroachdb/crlib v0.0.0-20241112164430-1264a2edc35b // indirect
 	github.com/cockroachdb/errors v1.11.3 // indirect
@@ -130,6 +130,8 @@ require (
 	github.com/wlynxg/anet v0.0.5 // indirect
 	github.com/x448/float16 v0.8.4 // indirect
 	github.com/xo/terminfo v1.2.0 // indirect
+	github.com/zishang520/socket.io/clients/engine/v3 v3.0.6 // indirect
+	github.com/zishang520/socket.io/clients/socket/v3 v3.0.6 // indirect
 	github.com/zishang520/socket.io/parsers/engine/v3 v3.0.6 // indirect
 	github.com/zishang520/socket.io/parsers/socket/v3 v3.0.6 // indirect
 	github.com/zishang520/socket.io/servers/engine/v3 v3.0.6 // indirect
@@ -159,6 +161,7 @@ require (
 	gonum.org/v1/gonum v0.17.0 // indirect
 	google.golang.org/protobuf v1.37.0-rc.1 // indirect
 	lukechampine.com/blake3 v1.5.1 // indirect
+	resty.dev/v3 v3.0.0-rc.4 // indirect
 )
 
 // skein next is not published: the sibling worktree of its local `next` branch, beside this repository
