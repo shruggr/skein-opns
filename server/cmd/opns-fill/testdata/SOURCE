@@ -1,0 +1,6 @@
+Answers of https://api.1sat.app/1sat, recorded 2026-12-23:
+list.json        POST /opns/overlay/requestSyncResponse (X-BSV-Topic: tm_opns, {"version":1,"since":0,"limit":0}): the
+                 first four and the last two of its 63,543 rows (31,774 transactions), 7.3 MB in 0.8 s
+genesis.beef     GET /beef/58b7558ea379f24266c7e2f5fe321992ad9a724fd7a87423ba412677179ccb25
+935e2a47.beef    GET /beef/935e2a477bda8709874c548fda2d504d490891ccfa5f8443705a8b6a3f403fda (the first mint)
+The one-line answers (a spend, no spend, 404) are in the tests as recorded.

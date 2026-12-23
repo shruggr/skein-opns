@@ -71,3 +71,32 @@ Both need `SKEIN_OVERLAY_DIR` (a skein-overlay folder), `SKEIN_SIGNER_DIR` (a sk
 `SKEIN_MESSAGEBOX_DIR` (a skein-messagebox folder with `zig-out/dist/messagebox`) (one unset: skipped), and this
 repository's `zig-out/dist/opns` and `zig-out/dist/handles` (`zig build dist`). The chain app is `SKEIN_CHAIN_DIR` when set, else skein's
 committed copy.
+
+`TestBinaryFill` stands the same host up and runs the built `opns-fill` against it: seven of the mainnet
+mints and two made-up moves (one behind a funding input, one of two names together), read from a stand-in
+source; a limited run, the rest, a run with nothing to do; each name answered where it is now. `cmd/opns-fill`
+has its own tests over a stand-in source and instance.
+
+## The history fill: `opns-fill`
+
+`cmd/opns-fill` gives a RUNNING instance every mint and every move of a name there has been, over HTTP: it
+starts no host and needs no key.
+
+```
+opns-fill -instance URL -state DIR [-source https://api.1sat.app/1sat] [-fetch 1] [-limit N] [-dry-run]
+```
+
+1. It collects the tree from the source into the state folder: down from the genesis by each output's
+   spender, and the transactions the source's own overlay lists. Nothing is submitted. `-dry-run` stops
+   here with the counts; `-fetch` is how many requests are in flight.
+2. It submits one transaction at a time in chain order (height, then position in the block; the unmined
+   last), reads each STEAK, and follows each name from the output it landed on. `-limit N` stops after N.
+
+- The same command resumes a stopped run. After a finished one it asks what has been spent since and
+  submits that. A folder belongs to one instance and source; losing it costs time only (a repeated
+  submission answers the same STEAK).
+- Exit codes: 0 done (or the limit reached); 1 the instance refused a transaction, or did not take all of
+  it: the transaction and the answer are printed and in `problems.jsonl`, and nothing after it was sent; 3 a
+  fetch failed or the instance could not be reached: run it again; 2 the command line.
+- A transaction the source has no bytes of (404) is listed as `no bytes` and what hangs from it is left out.
+- A BEEF still unproven when it is submitted is broadcast by the instance, as any submission is.

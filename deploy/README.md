@@ -130,6 +130,7 @@ The repositories take each other by local paths: skein's `next` at `../wt-skein-
    first lists `tm_opns`. The third answers the page (its `index.html`). The second answers `{"type":"output-list","outputs":[]}` until the tree is
    populated: the instance holds nothing until the genesis and the mints are submitted to
    `POST /overlay/submit` (header `x-topics: tm_opns`, body a BEEF).
+   The whole history is given to it by `opns-fill` (`server/README.md`, "The history fill").
 10. The front is the operator's: TLS for the public host name to `127.0.0.1:8082`, the `Host` header kept.
     A host name whose first label is `opns` reaches the instance; another name needs
     `-host-name <name>=opns` on the run (so `-host-name D=opns` when `D` itself points here). A path `/@<handle>/…` names any instance whatever the host name.
