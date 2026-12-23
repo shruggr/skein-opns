@@ -5,7 +5,8 @@
 //  1. Collect the tree, submitting nothing: from the genesis down by the spend index (`/txo/<o>/spend`),
 //     together with the transactions the source's own overlay lists (`requestSyncResponse`).
 //  2. Submit to `<instance>/overlay/submit`, one at a time, in chain order (block height, then position in
-//     the block), following each name from the output the instance's own STEAK says it landed on.
+//     the block), following each name from the output the instance's own STEAK says it landed on. Each submission is
+//     whole: its BEEF carries the source of every input up to the last one that spends a name (BRC-150).
 //
 // The order is what makes it right: the topic judges a transaction once, over the coins it holds then, so
 // a transaction moving two names must come after both are held.

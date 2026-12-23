@@ -53,8 +53,8 @@ func TestBinaryFill(t *testing.T) {
 		mints[id[:4]] = fixtureTx(t, id)
 		txs = append(txs, mints[id[:4]])
 	}
-	// The name s moved behind a funding input (its value is asked for: MissingParents), then together with
-	// the name sh.
+	// The name s moved behind a funding input (whose value the topic needs: the tool carries its source, and a
+	// refusal would stop it), then together with the name sh.
 	var made chainhash.Hash
 	made[0] = 1
 	fund := moving([]uint64{1000}, &transaction.TransactionInput{SourceTXID: &made})

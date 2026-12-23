@@ -89,6 +89,8 @@ opns-fill -instance URL -state DIR [-source https://api.1sat.app/1sat] [-fetch 1
    here with the counts; `-fetch` is how many requests are in flight.
 2. It submits one transaction at a time in chain order (height, then position in the block; the unmined
    last), reads each STEAK, and follows each name from the output it landed on. `-limit N` stops after N.
+   A move's BEEF carries the source transaction of every input up to and including the last one that spends
+   a name (BRC-150, sender rule 4), each fetched from the source with its own proof; a mint's is the mint alone.
 
 - The same command resumes a stopped run. After a finished one it asks what has been spent since and
   submits that. A folder belongs to one instance and source; losing it costs time only (a repeated
@@ -97,6 +99,5 @@ opns-fill -instance URL -state DIR [-source https://api.1sat.app/1sat] [-fetch 1
   it: the transaction and the answer are printed and in `problems.jsonl`, and nothing after it was sent; 3 a
   fetch failed or the instance could not be reached: run it again; 2 the command line.
 - A transaction the source has no bytes of (404) is listed as `no bytes` and what hangs from it is left out.
-  So is a transaction the instance asks a parent's values for (422 `MissingParents`) that the source has no bytes of (`parent`);
-  the parents it has are carried in the BEEF, sent again until the instance has them all.
+  So is a transaction moving a name when the source has no bytes of a transaction its BEEF must carry (`parent`).
 - A BEEF still unproven when it is submitted is broadcast by the instance, as any submission is.

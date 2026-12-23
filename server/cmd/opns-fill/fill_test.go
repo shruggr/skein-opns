@@ -43,20 +43,20 @@ type world struct {
 	fail    map[string]int // a source path → the status it answers
 
 	// the instance
-	held       map[string]string                          // outpoint → "mine" or "name"
-	lands      map[string]uint32                          // a name's coin spent → where it lands (absent: burned)
-	needs      map[string][]string                        // txid → the parents it is refused for until its BEEF carries them
-	stillNeeds bool                                       // refused for the parent though carried
-	refuse     map[string]int                             // txid → a status
-	taken      map[string]*overlay.AdmittanceInstructions // txid → its STEAK
-	posts      []string                                   // every POST's subject, in order
-	src, in    *httptest.Server
+	held    map[string]string                          // outpoint → "mine" or "name"
+	lands   map[string]uint32                          // a name's coin spent → where it lands (absent: burned)
+	refuse  map[string]int                             // txid → a status
+	taken   map[string]*overlay.AdmittanceInstructions // txid → its STEAK
+	posts   []string                                   // every POST's subject, in order
+	carried map[string][]string                        // txid → what its last BEEF held beside it, sorted
+	valid   map[string]bool                            // txid → whether that BEEF verified (not when two of its made-up blocks share a height)
+	src, in *httptest.Server
 }
 
 func newWorld(t *testing.T) *world {
 	w := &world{t: t, txs: map[string]*transaction.Transaction{}, spends: map[string]string{}, fail: map[string]int{},
-		held: map[string]string{}, lands: map[string]uint32{}, needs: map[string][]string{}, refuse: map[string]int{},
-		taken: map[string]*overlay.AdmittanceInstructions{}}
+		held: map[string]string{}, lands: map[string]uint32{}, refuse: map[string]int{},
+		taken: map[string]*overlay.AdmittanceInstructions{}, carried: map[string][]string{}, valid: map[string]bool{}}
 	w.src = httptest.NewServer(http.HandlerFunc(w.serveSource))
 	w.in = httptest.NewServer(http.HandlerFunc(w.serveInstance))
 	t.Cleanup(w.src.Close)
@@ -165,27 +165,34 @@ func (w *world) serveInstance(rw http.ResponseWriter, r *http.Request) {
 	}
 	t := id.String()
 	w.posts = append(w.posts, t)
+	w.carried[t], w.valid[t] = nil, b.IsValid(false)
+	for h := range b.Transactions {
+		if h != *id {
+			w.carried[t] = append(w.carried[t], h.String())
+		}
+	}
+	slices.Sort(w.carried[t])
 	if st := w.refuse[t]; st != 0 {
 		rw.WriteHeader(st)
 		io.WriteString(rw, `{"status":"error","message":"made to refuse"}`)
 		return
 	}
+	// Stricter than the instance, which also reads what it holds: every source BRC-150 asks for is in the BEEF.
 	var lacking []string
-	for _, p := range w.needs[t] {
-		if w.stillNeeds || b.FindTransaction(p) == nil {
-			lacking = append(lacking, p)
+	for i, in := range tx.Inputs {
+		if w.held[outpoint(in.SourceTXID.String(), in.SourceTxOutIndex)] != "name" {
+			continue
+		}
+		for _, before := range tx.Inputs[:i+1] {
+			if p := before.SourceTXID.String(); b.FindTransaction(p) == nil && !slices.Contains(lacking, p) {
+				lacking = append(lacking, p)
+			}
 		}
 	}
 	if len(lacking) > 0 {
-		// The two forms the live instance answers in: a text longer than the SDK keeps is cut, mid-txid.
-		why := "call opns.topic.identify: MissingParents: " + strings.Join(lacking, ",")
-		if len(why) > 2048 {
-			why = "tm_opns: " + why[:2048]
-		} else {
-			why = "Unknown: tm_opns: MissingParents: " + strings.Join(lacking, ",")
-		}
 		rw.WriteHeader(422)
-		fmt.Fprintf(rw, `{"status":"error","code":"ERR_NOT_ADMITTED","description":%q}`, why)
+		fmt.Fprintf(rw, `{"status":"error","code":"ERR_NOT_ADMITTED","description":%q}`,
+			"Unknown: tm_opns: MissingParents: "+strings.Join(lacking, ","))
 		return
 	}
 	a := w.taken[t]
@@ -440,34 +447,51 @@ func TestFailedFetch(t *testing.T) {
 	w.posted(w.genesis, a, b, c)
 }
 
-// The inputs' values asked for: the parent merged, sent once more; asked for again, the run stops.
-func TestMissingParents(t *testing.T) {
-	w := newWorld(t)
-	a := w.mint(101, 0, coinAt{w.genesis, 0})
-	fund := w.tx(99, 0, 1)
-	move := w.tx(102, 0, 2, coinAt{fund, 0}, coinAt{a, 2})
-	w.lands[coinAt{a, 2}.String()] = 1
-	w.needs[move.TxID().String()] = []string{fund.TxID().String()}
-	w.filled(t.TempDir())
-	w.posted(w.genesis, a, move, move)
+func (w *world) carries(tx *transaction.Transaction, want ...*transaction.Transaction) {
+	w.t.Helper()
+	var ids []string
+	for _, s := range want {
+		ids = append(ids, s.TxID().String())
+	}
+	slices.Sort(ids)
+	if got := w.carried[tx.TxID().String()]; !slices.Equal(got, ids) {
+		w.t.Fatalf("%s carried\n%s\nwant\n%s", tx.TxID(), strings.Join(got, "\n"), strings.Join(ids, "\n"))
+	}
+	if !w.valid[tx.TxID().String()] {
+		w.t.Fatalf("the BEEF of %s does not verify", tx.TxID())
+	}
+}
 
-	w = newWorld(t)
-	a = w.mint(101, 0, coinAt{w.genesis, 0})
-	fund = w.tx(99, 0, 1)
-	move = w.tx(102, 0, 2, coinAt{fund, 0}, coinAt{a, 2})
-	w.needs[move.TxID().String()] = []string{fund.TxID().String()}
-	w.stillNeeds = true
+// A move carries the source of every input up to and including the name's, and none after it; a mint carries
+// nothing. Asked for a parent all the same, the tool does not send again: the run stops.
+func TestSourcesCarried(t *testing.T) {
+	build := func() (*world, *transaction.Transaction, *transaction.Transaction, *transaction.Transaction) {
+		w := newWorld(t)
+		a := w.mint(101, 0, coinAt{w.genesis, 0})
+		fund, change := w.tx(99, 0, 1), w.tx(99, 2, 1)
+		move := w.tx(102, 0, 2, coinAt{fund, 0}, coinAt{a, 2}, coinAt{change, 0})
+		w.lands[coinAt{a, 2}.String()] = 1
+		return w, a, fund, move
+	}
+	w, a, fund, move := build()
+	w.filled(t.TempDir())
+	w.posted(w.genesis, a, move)
+	w.carries(a)
+	w.carries(move, fund, a)
+
+	w, a, _, move = build()
+	w.refuse[move.TxID().String()] = 422
 	err, _ := w.fill(t.TempDir(), 0, false)
-	if r := refused(t, err, move); r.status != 422 || !strings.Contains(r.body, "MissingParents") {
+	if r := refused(t, err, move); r.status != 422 {
 		t.Fatal(r)
 	}
-	w.posted(w.genesis, a, move, move)
+	w.posted(w.genesis, a, move)
 }
 
 // The shape of 32e874ad… (mainnet, height 877120): names, two of them later moves found while submitting,
-// spent together behind 42 coins the topic does not follow. It is judged only with all 42 sources, and one
-// answer names 30: sent until they are all carried, once each name is held.
-func TestManyMissingParents(t *testing.T) {
+// spent together behind 42 coins the topic does not follow. Submitted once, with all 42 sources and the
+// names' own.
+func TestManySourcesCarried(t *testing.T) {
 	w := newWorld(t)
 	a := w.mint(101, 0, coinAt{w.genesis, 0})
 	b := w.mint(102, 0, coinAt{a, 0})
@@ -475,24 +499,24 @@ func TestManyMissingParents(t *testing.T) {
 	a1, b1 := w.tx(104, 0, 1, coinAt{a, 2}), w.tx(105, 0, 1, coinAt{b, 2})
 	a2 := w.tx(106, 0, 1, coinAt{a1, 0})
 	var coins []coinAt
-	var parents []string
-	for range 42 {
-		p := w.tx(90, 0, 1)
-		coins, parents = append(coins, coinAt{p, 0}), append(parents, p.TxID().String())
+	var sources []*transaction.Transaction
+	for i := range uint32(42) {
+		p := w.tx(1+i, 0, 1)
+		coins, sources = append(coins, coinAt{p, 0}), append(sources, p)
 	}
 	names := []coinAt{{a2, 0}, {b1, 0}, {c, 2}}
-	all := w.tx(107, 0, 45, append(coins, names...)...)
+	coins = append(append(coins, names...), coinAt{w.tx(91, 0, 1), 0}) // and a funding input
+	all := w.tx(107, 0, 45, coins...)
 	after := w.tx(108, 0, 1, coinAt{all, 43})
-	w.needs[all.TxID().String()] = parents
 	for _, o := range []coinAt{{a, 2}, {b, 2}, {a1, 0}, {all, 43}} {
 		w.lands[o.String()] = 0
 	}
 	for i, o := range names {
 		w.lands[o.String()] = uint32(42 + i)
 	}
-	dir := t.TempDir()
-	out := w.filled(dir)
-	w.posted(w.genesis, a, b, c, a1, b1, a2, all, all, all, after)
+	out := w.filled(t.TempDir())
+	w.posted(w.genesis, a, b, c, a1, b1, a2, all, after)
+	w.carries(all, append(sources, a2, b1, c)...)
 	if strings.Contains(out, "problem") {
 		t.Fatal(out)
 	}
@@ -501,8 +525,9 @@ func TestManyMissingParents(t *testing.T) {
 	}
 }
 
-// A parent the source has no bytes of: that transaction and what follows it are left out and told, the
-// rest goes in; run again with the parent there, they go in too.
+// A source that must be carried and has no bytes: that transaction is not submitted, it and what follows it
+// are left out and told, the rest goes in; run again with the source there, they go in too. Any other failed
+// fetch of it stops the run.
 func TestParentWithoutBytes(t *testing.T) {
 	w := newWorld(t)
 	a := w.mint(101, 0, coinAt{w.genesis, 0})
@@ -512,16 +537,21 @@ func TestParentWithoutBytes(t *testing.T) {
 	b := w.mint(104, 0, coinAt{a, 0})
 	w.lands[coinAt{a, 2}.String()], w.lands[coinAt{move, 1}.String()] = 1, 0
 	id := fund.TxID().String()
-	w.needs[move.TxID().String()] = []string{id}
-	delete(w.txs, id)
 	dir := t.TempDir()
+	w.fail["/beef/"+id] = 502
+	if err, _ := w.fill(dir, 0, false); err == nil || !strings.Contains(err.Error(), move.TxID().String()+" was not submitted: its parent: ") {
+		t.Fatal(err)
+	}
+	w.posted(w.genesis, a)
+	clear(w.fail)
+	delete(w.txs, id)
 	if out := w.filled(dir); !strings.Contains(out, "problem: "+move.TxID().String()+" at parent: 404 no bytes of its parent "+id) {
 		t.Fatal(out)
 	}
-	w.posted(w.genesis, a, move, b)
+	w.posted(b)
 	w.txs[id] = fund
 	w.filled(dir)
-	w.posted(move, move, on)
+	w.posted(move, on)
 }
 
 // A refusal stops the run, and so does a 200 that took nothing; run again, the same one is first.

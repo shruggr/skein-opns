@@ -3,13 +3,10 @@ package main
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"regexp"
 	"slices"
-	"strings"
 
 	"github.com/bsv-blockchain/go-sdk/overlay"
 	"github.com/bsv-blockchain/go-sdk/transaction"
@@ -52,66 +49,6 @@ func (in *instance) post(beef []byte) (int, string, error) {
 	defer resp.Body.Close()
 	b, err := io.ReadAll(resp.Body)
 	return resp.StatusCode, string(b), err
-}
-
-var missingParents = regexp.MustCompile(`MissingParents: ([0-9a-f]{64}(?:,[0-9a-f]{64})*)`)
-
-// noParent: a parent the instance asks for that the source has no bytes of: the transaction cannot be judged.
-type noParent struct{ parent string }
-
-func (e *noParent) Error() string { return "no bytes of its parent " + e.parent }
-
-// submit: raw (txid's BEEF) sent; refused for want of the inputs' values (422 MissingParents), sent again
-// with the parents it names, which parent fetches. One answer may not name them all: an error's text is cut
-// at 2,048 bytes on its way out of the topic (skein-sdk lib/sk.zig, last_error), which is 30 txids. So it
-// goes on while each answer names a parent not carried yet; one that names none is the answer.
-func (in *instance) submit(txid string, raw []byte, parent func(string) ([]byte, error)) (int, string, error) {
-	send := raw
-	var b *transaction.Beef
-	carried := map[string]bool{}
-	for {
-		status, body, err := in.post(send)
-		if err != nil || status != http.StatusUnprocessableEntity {
-			return status, body, err
-		}
-		m := missingParents.FindStringSubmatch(body)
-		if m == nil {
-			return status, body, nil
-		}
-		if b == nil {
-			if b, _, _, err = readBeef(raw, txid); err != nil {
-				return 0, "", err
-			}
-		}
-		more := false
-		for _, p := range strings.Split(m[1], ",") {
-			if carried[p] {
-				continue
-			}
-			pr, err := parent(p)
-			if a := (*answerError)(nil); errors.As(err, &a) && a.status == http.StatusNotFound {
-				return 0, "", &noParent{p}
-			}
-			if err != nil {
-				return 0, "", fmt.Errorf("its parent: %w", err)
-			}
-			pb, _, _, err := readBeef(pr, p)
-			if err != nil {
-				return 0, "", fmt.Errorf("its parent %s: %w", p, err)
-			}
-			if err := b.MergeBeef(pb); err != nil {
-				return 0, "", fmt.Errorf("its parent %s merged: %w", p, err)
-			}
-			carried[p], more = true, true
-		}
-		if !more {
-			return status, body, nil
-		}
-		// Bytes, not AtomicBytes: that drops a proven subject's parents.
-		if send, err = b.Bytes(); err != nil {
-			return 0, "", err
-		}
-	}
 }
 
 // steakOf: the topic's part of a STEAK; nil when the answer is not one, or the topic took nothing.

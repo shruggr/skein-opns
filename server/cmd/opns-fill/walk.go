@@ -425,7 +425,7 @@ func (q queue) Less(i, j int) bool {
 
 // next: the transaction to submit now, with its BEEF, taken from the queue. Of unmined ones, one whose BEEF
 // (which carries its unmined ancestors) holds no other still queued.
-func (f *fill) next(q *queue) (txRec, []byte, *transaction.Transaction, error) {
+func (f *fill) next(q *queue) (txRec, []byte, *transaction.Beef, *transaction.Transaction, error) {
 	read := func(r txRec) ([]byte, *transaction.Beef, *transaction.Transaction, error) {
 		raw, err := os.ReadFile(f.beefPath(r.Txid))
 		if err != nil {
@@ -436,19 +436,19 @@ func (f *fill) next(q *queue) (txRec, []byte, *transaction.Transaction, error) {
 	}
 	if (*q)[0].Height != nil {
 		r := heap.Pop(q).(txRec)
-		raw, _, tx, err := read(r)
-		return r, raw, tx, err
+		raw, b, tx, err := read(r)
+		return r, raw, b, tx, err
 	}
 	for i, r := range *q {
 		raw, b, tx, err := read(r)
 		if err != nil {
-			return r, nil, nil, err
+			return r, nil, nil, nil, err
 		}
 		first := true
 		for _, other := range *q {
 			id, err := chainhash.NewHashFromHex(other.Txid)
 			if err != nil {
-				return r, nil, nil, err
+				return r, nil, nil, nil, err
 			}
 			if other.Txid != r.Txid && b.FindTransactionByHash(id) != nil {
 				first = false
@@ -457,10 +457,70 @@ func (f *fill) next(q *queue) (txRec, []byte, *transaction.Transaction, error) {
 		}
 		if first {
 			heap.Remove(q, i)
-			return r, raw, tx, nil
+			return r, raw, b, tx, nil
 		}
 	}
-	return txRec{}, nil, nil, errors.New("the unmined transactions left each hold another as an ancestor")
+	return txRec{}, nil, nil, nil, errors.New("the unmined transactions left each hold another as an ancestor")
+}
+
+// names: the outputs of a submitted transaction that names landed on, by its STEAK. (A mint's outputs 0 and 1
+// are mines.)
+func (f *fill) names(txid string) []uint32 {
+	s, ok := f.submitted[txid]
+	if !ok {
+		return nil
+	}
+	mint := f.txs[txid].Kind == kindMint
+	var out []uint32
+	for _, v := range s.Steak.OutputsToAdmit {
+		if !mint || v >= 2 {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// noSource: a source the submission must carry that the server has no bytes of: the names cannot be proven.
+type noSource struct{ txid string }
+
+func (e *noSource) Error() string { return "no bytes of its parent " + e.txid }
+
+// complete: what is submitted of tx, whose BEEF is raw, read as b. BRC-150, sender rule 4: the BEEF carries
+// the source transaction of every input before and including each one that spends a name, so that the name's
+// satoshi can be counted (BRC-159); with several names, up to the last of them. Every name tx spends has
+// landed by now, the submissions being in chain order. Without one (a mint) it is raw as it is.
+func (f *fill) complete(raw []byte, b *transaction.Beef, tx *transaction.Transaction) ([]byte, error) {
+	last := -1
+	for i, in := range tx.Inputs {
+		if slices.Contains(f.names(in.SourceTXID.String()), in.SourceTxOutIndex) {
+			last = i
+		}
+	}
+	if last < 0 {
+		return raw, nil
+	}
+	for _, in := range tx.Inputs[:last+1] {
+		if b.FindTransactionByHash(in.SourceTXID) != nil {
+			continue
+		}
+		id := in.SourceTXID.String()
+		sr, err := f.source.beef(id)
+		if a := (*answerError)(nil); errors.As(err, &a) && a.status == http.StatusNotFound {
+			return nil, &noSource{id}
+		}
+		if err != nil {
+			return nil, fmt.Errorf("its parent: %w", err)
+		}
+		sb, _, _, err := readBeef(sr, id)
+		if err != nil {
+			return nil, fmt.Errorf("its parent %s: %w", id, err)
+		}
+		if err := b.MergeBeef(sb); err != nil {
+			return nil, fmt.Errorf("its parent %s merged: %w", id, err)
+		}
+	}
+	// Bytes, not AtomicBytes: that drops a proven subject's sources.
+	return b.Bytes()
 }
 
 // submitAll: phase 2.
@@ -498,19 +558,24 @@ func (f *fill) submitAll(limit int) error {
 		}
 	}
 	for q.Len() > 0 && (limit == 0 || n < limit) {
-		r, raw, tx, err := f.next(&q)
+		r, raw, b, tx, err := f.next(&q)
 		if err != nil {
 			return err
 		}
-		start := time.Now()
-		status, body, err := f.instance.submit(r.Txid, raw, f.source.beef)
-		if np := (*noParent)(nil); errors.As(err, &np) {
+		send, err := f.complete(raw, b, tx)
+		if ns := (*noSource)(nil); errors.As(err, &ns) {
 			// Never to be judged: left out, and with it whatever follows its outputs.
-			if err := f.putProblem(problemRec{Txid: r.Txid, At: "parent", Status: http.StatusNotFound, Body: np.Error()}); err != nil {
+			if err := f.putProblem(problemRec{Txid: r.Txid, At: "parent", Status: http.StatusNotFound, Body: ns.Error()}); err != nil {
 				return err
 			}
 			continue
 		}
+		if err != nil {
+			progress()
+			return fmt.Errorf("%s was not submitted: %w", r.Txid, err)
+		}
+		start := time.Now()
+		status, body, err := f.instance.post(send)
 		if err != nil {
 			progress()
 			return fmt.Errorf("%s was not submitted: %w", r.Txid, err)
@@ -597,13 +662,8 @@ func (f *fill) whole(txid string) error {
 }
 
 // follow: the names a submitted transaction's STEAK landed: whoever spends each goes into the queue.
-// (A mint's outputs 0 and 1 are mines: the collection asked for them.)
 func (f *fill) follow(txid string, q *queue) error {
-	mint := f.txs[txid].Kind == kindMint
-	for _, v := range f.submitted[txid].Steak.OutputsToAdmit {
-		if mint && v < 2 {
-			continue
-		}
+	for _, v := range f.names(txid) {
 		sp, ok, err := f.spender(txid, v)
 		if err != nil {
 			return err
