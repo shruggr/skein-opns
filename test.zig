@@ -21,6 +21,7 @@ const ordinal = @import("src/ordinal.zig");
 const ordlock = @import("src/ordlock.zig");
 const bind = @import("src/bind.zig");
 const opns_page = @import("src/page.zig");
+const opns_profile = @import("src/profile.zig");
 
 test {
     _ = opns_page; // the page's read: its tests in src/page.zig
@@ -750,14 +751,14 @@ test "metadata and documentation of both programs through the contracts" {
     try arg.put("topic", cbor.string(TOPIC));
     const md = try topic.handle(&k, opns_topic, "metadata", arg.value());
     try testing.expectEqualStrings("OpNS", Value.str(md.get("name")).?);
-    try testing.expectEqualStrings("0.5.0", Value.str(md.get("version")).?);
+    try testing.expectEqualStrings("0.6.0", Value.str(md.get("version")).?);
     const doc = try topic.handle(&k, opns_topic, "documentation", arg.value());
     try testing.expect(std.mem.indexOf(u8, Value.str(doc.get("documentation")).?, "tm_opns") != null);
     var sarg = cbor.MapBuilder.init(a);
     try sarg.put("service", cbor.string(SERVICE));
     const lmd = try lookup.handle(&k, opns_lookup, "metadata", sarg.value());
     try testing.expectEqualStrings("OpNS", Value.str(lmd.get("name")).?);
-    try testing.expectEqualStrings("0.5.0", Value.str(lmd.get("version")).?);
+    try testing.expectEqualStrings("0.6.0", Value.str(lmd.get("version")).?);
     const ldoc = try lookup.handle(&k, opns_lookup, "documentation", sarg.value());
     try testing.expect(std.mem.indexOf(u8, Value.str(ldoc.get("documentation")).?, "ls_opns") != null);
 }
@@ -974,19 +975,20 @@ test "query: not a map, an unknown type, a name not a string, a listed query's b
     }
 }
 
-test "manifest: the app opns, its programs topic, lookup and page at bin/*.wasm, two read rows (/opns for the page, /opns/output/ for the outpoint route), no types, no services" {
+test "manifest: the app opns, its programs topic, lookup, page and profile at bin/*.wasm, two read rows (/opns for the page, /opns/output/ for the outpoint route), no types, no services" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const j = try std.json.parseFromSliceLeaky(std.json.Value, a, @embedFile("etc/app.json"), .{});
     try testing.expectEqualStrings("app", j.object.get("kind").?.string);
     try testing.expectEqualStrings("opns", j.object.get("name").?.string);
-    try testing.expectEqualStrings("0.5.0", j.object.get("version").?.string);
+    try testing.expectEqualStrings("0.6.0", j.object.get("version").?.string);
     const ps = j.object.get("programs").?.object;
-    try testing.expectEqual(@as(usize, 3), ps.count());
+    try testing.expectEqual(@as(usize, 4), ps.count());
     try testing.expectEqualStrings("bin/topic.wasm", ps.get("topic").?.string);
     try testing.expectEqualStrings("bin/lookup.wasm", ps.get("lookup").?.string);
     try testing.expectEqualStrings("bin/page.wasm", ps.get("page").?.string);
+    try testing.expectEqualStrings("bin/profile.wasm", ps.get("profile").?.string);
     const rs = j.object.get("routes").?.array.items;
     try testing.expectEqual(@as(usize, 2), rs.len);
     const r = rs[0].object;
@@ -1909,8 +1911,9 @@ fn profileBytes(a: Allocator, entries: []const cbor.Entry) ![]const u8 {
 /// what to break.
 const Make = struct {
     owner: u8 = 7,
-    /// The coin the lock key is derived for (the signature always uses `coin`).
+    /// The coin the lock key is derived for, and the one the signature is.
     lock_coin: bind.Outpoint = coin,
+    sig_coin: bind.Outpoint = coin,
     fields: []const []const u8,
     /// Sign these bytes instead of the fields.
     sign_other: bool = false,
@@ -1925,7 +1928,7 @@ fn makeBind(a: Allocator, m: Make) ![]const u8 {
     const w_ = ProtoWallet.init(try keyOf(m.owner));
     const protocol = if (m.layout) |l| l.protocol else bind.protocol;
     const lock_key_id = if (m.layout) |l| l.key_id else try bind.keyId(a, m.lock_coin);
-    const sig_key_id = if (m.layout) |l| l.key_id else try bind.keyId(a, coin);
+    const sig_key_id = if (m.layout) |l| l.key_id else try bind.keyId(a, m.sig_coin);
     const lock_pub = try w_.getPublicKey(a, .{ .protocol = protocol, .key_id = lock_key_id, .counterparty = .{ .type_ = .anyone }, .for_self = true });
     const data = if (m.sign_other) "something else" else try std.mem.concat(a, u8, m.fields);
     const sig = try w_.createSignature(a, .{ .protocol = protocol, .key_id = sig_key_id, .counterparty = .{ .type_ = .anyone }, .data = data });
@@ -2064,4 +2067,73 @@ test "bind: an inscription after the drops is read and checked like a plain bind
     const bad = try makeBind(a, .{ .fields = try stdFields(a, prof), .sign_other = true });
     try testing.expect((try bind.read(a, try std.mem.concat(a, u8, &.{ bad, env.items }), coin)) == null);
     try testing.expect((try bind.read(a, inscribed, .{ .txid = coin.txid, .vout = 0 })) == null);
+}
+
+// --- the published profile (src/profile.zig, the call `opns.profile.published`) ---
+
+fn askPublished(k: *Kernel, o: Out) !Value {
+    var arg = cbor.MapBuilder.init(k.a);
+    try arg.put("outpoint", cbor.string(try std.fmt.allocPrint(k.a, "{s}.{d}", .{ &hexOf(o.txid), o.vout })));
+    return opns_profile.publishedAnswer(k, arg.value());
+}
+
+/// The bind of `owner` for the domain x.test, made by spending `o`.
+fn bindFor(a: Allocator, owner: u8, o: Out) ![]const u8 {
+    const p = try profileBytes(a, &.{ .{ .key = "domain", .value = cbor.string("x.test") }, .{ .key = "name", .value = cbor.string("Dee") } });
+    const id = try a.dupe(u8, &try identityOf(owner));
+    const at: bind.Outpoint = .{ .txid = o.txid, .vout = o.vout };
+    return makeBind(a, .{ .owner = owner, .lock_coin = at, .sig_coin = at, .fields = try a.dupe([]const u8, &.{ "identity", id, "profile", p }) });
+}
+
+fn expectProfile(k: *Kernel, o: Out, name: []const u8, owner: ?u8) !void {
+    const got = try askPublished(k, o);
+    try testing.expectEqualStrings(name, Value.str(got.get("name")).?);
+    const p = got.get("profile").?;
+    const w_ = owner orelse return testing.expect(p == .null);
+    try testing.expectEqualSlices(u8, &try identityOf(w_), Value.bytesOf(p.get("identity")).?);
+    try testing.expectEqualStrings("x.test", Value.str(p.get("domain")).?);
+    try testing.expectEqualStrings("Dee", Value.str(p.get("name")).?);
+    try testing.expect(p.get("avatar") == null);
+}
+
+test "published: a profile checked against the coin it was made from; the mint's output, a plain transfer and a profile made for another coin: null; an output spent since still answers; rolled back, a mine, an unknown outpoint: no name" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try Fixtures.load(a);
+    var k: Kernel = .{ .a = a };
+    try playAll(&k, try treeRaws(a, f));
+    const s = originOf(f, "935e2a47");
+    try expectProfile(&k, s, "s", null);
+    const t1 = try mkv(a, &.{s}, &.{.{ .script = try bindFor(a, 7, s) }}, 1);
+    _ = try play(&k, t1);
+    try expectProfile(&k, outAt(t1, 0), "s", 7);
+    // A plain transfer, then a profile whose key ID names another coin than the one spent.
+    const t2 = try mkv(a, &.{outAt(t1, 0)}, &.{.{ .script = "\x51" }}, 2);
+    _ = try play(&k, t2);
+    try expectProfile(&k, outAt(t2, 0), "s", null);
+    try expectProfile(&k, outAt(t1, 0), "s", 7);
+    const t3 = try mkv(a, &.{outAt(t2, 0)}, &.{.{ .script = try bindFor(a, 7, s) }}, 3);
+    _ = try play(&k, t3);
+    try expectProfile(&k, outAt(t3, 0), "s", null);
+    try rollback(&k, t3);
+    try testing.expect(try askPublished(&k, outAt(t3, 0)) == .null);
+    for ([_]Out{ .{ .txid = s.txid, .vout = 0 }, .{ .txid = @splat(9), .vout = 0 } }) |o| try testing.expect(try askPublished(&k, o) == .null);
+    try testing.expectError(error.BadArgs, opns_profile.publishedAnswer(&k, .{ .map = &.{} }));
+}
+
+test "published: two names spent in one transaction: each output's profile is checked against the coin of its own name" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try Fixtures.load(a);
+    var k: Kernel = .{ .a = a };
+    try playAll(&k, try treeRaws(a, f));
+    const s = originOf(f, "935e2a47");
+    const j = originOf(f, "2b00ff12");
+    const t1 = try mkv(a, &.{ s, j }, &.{ .{ .script = try bindFor(a, 7, s) }, .{ .script = try bindFor(a, 8, j) } }, 1);
+    const p = try play(&k, t1);
+    try testing.expectEqualSlices(u32, &.{ 0, 1 }, p.removed);
+    try expectProfile(&k, outAt(t1, 0), "s", 7);
+    try expectProfile(&k, outAt(t1, 1), "j", 8);
 }

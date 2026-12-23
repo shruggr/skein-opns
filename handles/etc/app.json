@@ -1,0 +1,26 @@
+{
+  "kind": "app",
+  "name": "handles",
+  "version": "0.1.0",
+  "programs": {
+    "handles": "bin/handles.wasm"
+  },
+  "types": ["key"],
+  "calls": {
+    "signer": ["2/certificate signature", "2/certificate field encryption"]
+  },
+  "config": {
+    "handles": {}
+  },
+  "routes": [
+    {
+      "kind": "request",
+      "path": "/handles/register",
+      "role": "anyone",
+      "door": "handles.noHeaders",
+      "checks": ["handles.registrable"],
+      "handler": "handles.register"
+    }
+  ],
+  "description": "Registers an OpNS name as a handle of this site, from the profile its owner published on chain. Install it beside the opns app (whose facts and profile check it asks through opns.profile.published and opns.lookup.lookup) and the signer app. POST /handles/register {outpoint: <txid hex>.<vout>}, unsigned, anyone: the published output must be a name's output admitted in tm_opns (404), the name's current one (409), carry a valid profile (422) for config.handles.domain (422); the instance then issues the BRC-169 handle certificate as itself (its identity key the certifier, the revocation outpoint the published output) through four signing threads and answers {certificate, keyringForSubject}, the wallet's copy. Its facts, stated together: handles/key/<key hex> = the key (33 bytes, the type bin/key.wasm) while it is hosted, zeros (the zero hash) when it is not, which a reader takes as not hosted (config.messagebox.hosted = handles/key); handles/cert/<name> = the certificate as anyone reads it. The image puts two reads at the root: handles.resolve at /.well-known/metanet-handles/resolve (BRC-169 5.2: 200 while the latest certificate's revocation outpoint is where the name is now, 410 once it moved, 404 none) and handles.manifest at /manifest.json (the page's manifest with metanet.trust and metanet.handles). config.handles: domain (required), origin (https://<domain>), messagebox (<origin>/messagebox), name, note, icon."
+}

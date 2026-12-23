@@ -49,7 +49,7 @@ pub fn identify(a: std.mem.Allocator, call: topic.Call) anyerror!topic.Instructi
 }
 
 pub fn metadata(_: std.mem.Allocator, _: []const u8) anyerror!topic.Metadata {
-    return .{ .name = "OpNS", .short_description = "The OpNS tree and its names: the genesis, every mint from a held mine, every name from its mint forward", .version = "0.5.0" };
+    return .{ .name = "OpNS", .short_description = "The OpNS tree and its names: the genesis, every mint from a held mine, every name from its mint forward", .version = "0.6.0" };
 }
 
 pub fn documentation(_: std.mem.Allocator, _: []const u8) anyerror![]const u8 {
