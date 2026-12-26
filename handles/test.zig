@@ -518,6 +518,20 @@ test "the manifest: the page's file with trust and handles set, its permissions 
     try testing.expectEqualStrings("https://x.test/.well-known/metanet-handles/resolve", Value.str(hs.get("resolve")).?);
     try testing.expectEqualStrings("https://x.test/messagebox", Value.str(hs.get("messagebox")).?);
     try testing.expectEqualStrings("x.test", Value.str(hs.get("domain")).?);
+    // The page's permissions gain the signed session with this instance's key, once.
+    const key_hex = try std.fmt.allocPrint(a, "{x}", .{(try pubOf(INSTANCE))[0..]});
+    const added = mt.get("groupPermissions").?.get("protocolPermissions").?;
+    try testing.expectEqual(@as(usize, 1), added.array.len);
+    try testing.expectEqual(@as(i128, 2), added.array[0].get("protocolID").?.array[0].int);
+    try testing.expectEqualStrings("auth message signature", Value.str(added.array[0].get("protocolID").?.array[1]).?);
+    try testing.expectEqualStrings(key_hex, Value.str(added.array[0].get("counterparty").?).?);
+    m.page = try std.fmt.allocPrint(a, "{{\"metanet\":{{\"groupPermissions\":{{\"protocolPermissions\":[{{\"protocolID\":[1,\"opns name\"],\"description\":\"n\"}},{{\"protocolID\":[2,\"auth message signature\"],\"counterparty\":\"{s}\",\"description\":\"s\"}}]}}}}}}", .{key_hex});
+    const kept = (try Answer.of(a, try h.manifestAnswer(&m))).body.get("metanet").?.get("groupPermissions").?.get("protocolPermissions").?;
+    try testing.expectEqual(@as(usize, 2), kept.array.len);
+    try testing.expectEqualStrings("opns name", Value.str(kept.array[0].get("protocolID").?.array[1]).?);
+    // No page: no permissions are made up.
+    m.page = null;
+    try testing.expect((try Answer.of(a, try h.manifestAnswer(&m))).body.get("metanet").?.get("groupPermissions") == null);
     m.identity = null;
     try testing.expectEqual(@as(i128, 503), (try Answer.of(a, try h.manifestAnswer(&m))).status);
 }

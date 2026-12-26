@@ -1,7 +1,7 @@
 {
   "kind": "app",
   "name": "handles",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "programs": {
     "handles": "bin/handles.wasm"
   },

@@ -420,7 +420,8 @@ fn manifest(r: *sk.Read, _: sk.Request) anyerror!Value {
     return manifestAnswer(r);
 }
 
-/// The one `/manifest.json`, over a read's context: the page's file (its wallet permissions) with
+/// The one `/manifest.json`, over a read's context: the page's file (its wallet permissions, plus the
+/// signed session with this instance's key: `sessionPermission`) with
 /// `metanet.trust` (the certifier: this instance's identity key) and `metanet.handles` set; those two
 /// alone when the image holds no page. `domain` is no member of BRC-169's (clients ignore what they do
 /// not know): the page reads there which domain a name is published for.
@@ -433,15 +434,19 @@ pub fn manifestAnswer(c: anytype) !Value {
         return jsonAnswer(a, 503, m.value());
     };
     var doc: std.json.Value = .{ .object = .empty };
+    var page = false;
     if (try c.read(PAGE_MANIFEST)) |bytes| {
         doc = std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{}) catch return sk.report("handles: the page's manifest.json is not JSON");
         if (doc != .object) return sk.report("handles: the page's manifest.json is not a JSON object");
+        page = true;
     }
     const metanet = try objectIn(a, &doc.object, "metanet");
+    const identity_hex = try std.fmt.allocPrint(a, "{x}", .{identity[0..]});
+    if (page) try sessionPermission(a, metanet, identity_hex);
     var trust: std.json.ObjectMap = .empty;
     for ([_]struct { []const u8, ?[]const u8 }{ .{ "name", cfg.name }, .{ "note", cfg.note }, .{ "icon", cfg.icon } }) |e|
         if (e[1]) |v| try trust.put(a, e[0], .{ .string = v });
-    try trust.put(a, "publicKey", .{ .string = try std.fmt.allocPrint(a, "{x}", .{identity[0..]}) });
+    try trust.put(a, "publicKey", .{ .string = identity_hex });
     var handles: std.json.ObjectMap = .empty;
     try handles.put(a, "version", .{ .string = HANDLES_VERSION });
     try handles.put(a, "resolve", .{ .string = try std.mem.concat(a, u8, &.{ cfg.origin, RESOLVE_PATH }) });
@@ -451,6 +456,33 @@ pub fn manifestAnswer(c: anytype) !Value {
     try metanet.put(a, "handles", .{ .object = handles });
     return bytesAnswer(a, 200, try std.json.Stringify.valueAlloc(a, doc, .{ .whitespace = .indent_2 }));
 }
+
+/// The page's wallet permissions gain the one entry only this instance can write: a signed session
+/// (BRC-103/104, `[2,"auth message signature"]`) with THIS instance's identity key, which the page's
+/// static file cannot know. A wallet then asks for it at connect with the rest, not at the first signed
+/// request to this site or to a mailbox it hosts. An entry already naming this key is left alone.
+fn sessionPermission(a: Allocator, metanet: *std.json.ObjectMap, identity_hex: []const u8) !void {
+    const group = try objectIn(a, metanet, "groupPermissions");
+    const g = try group.getOrPut(a, "protocolPermissions");
+    if (!g.found_existing or g.value_ptr.* != .array) g.value_ptr.* = .{ .array = std.json.Array.init(a) };
+    for (g.value_ptr.array.items) |e| {
+        if (e != .object) continue;
+        const id = e.object.get("protocolID") orelse continue;
+        const cp = e.object.get("counterparty") orelse continue;
+        if (id != .array or id.array.items.len != 2 or id.array.items[1] != .string or cp != .string) continue;
+        if (std.mem.eql(u8, id.array.items[1].string, SESSION_PROTOCOL) and std.mem.eql(u8, cp.string, identity_hex)) return;
+    }
+    var id = std.json.Array.init(a);
+    try id.append(.{ .integer = 2 });
+    try id.append(.{ .string = SESSION_PROTOCOL });
+    var entry: std.json.ObjectMap = .empty;
+    try entry.put(a, "protocolID", .{ .array = id });
+    try entry.put(a, "counterparty", .{ .string = identity_hex });
+    try entry.put(a, "description", .{ .string = "Open a signed session with this site and the mailboxes it hosts" });
+    try g.value_ptr.array.append(.{ .object = entry });
+}
+
+const SESSION_PROTOCOL = "auth message signature";
 
 /// The object at `key` in `o`, made (empty) when absent or not an object (1sat-accounts `src/main.zig`).
 fn objectIn(a: Allocator, o: *std.json.ObjectMap, key: []const u8) !*std.json.ObjectMap {
