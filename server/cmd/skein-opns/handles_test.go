@@ -517,7 +517,7 @@ func TestBinaryHandles(t *testing.T) {
 // certificate, nil where the key was hosted already).
 func handlesFacts(t *testing.T, home string, keys []*ec.PrivateKey, outputs []string) {
 	t.Helper()
-	h, err := host.Start(context.Background(), host.Config{Home: home, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	h, err := host.Start(context.Background(), host.Config{Home: home, HostInstance: instance, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	if err != nil {
 		t.Fatal(err)
 	}

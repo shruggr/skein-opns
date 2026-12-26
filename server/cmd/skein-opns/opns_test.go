@@ -5,9 +5,9 @@ package main
 // (skein's default rows; installs apps/chain, apps/overlay, apps/opns, apps/signer, apps/handles,
 // apps/messagebox) and the six apps copied in, the handles app's and the messagebox's config written; the
 // binary run with -image opns=<image>, following a stand-in chaintracks service (-headers) and
-// broadcasting to a stand-in Arcade (-arc, -arc-events), both skein's gohost/testsupport; the host
-// instance claimed and the instance `opns` created by go-sdk's BRC-104 client over
-// the test's root key (the creator is root: a second claim and another key's registration are refused);
+// broadcasting to a stand-in Arcade (-arc, -arc-events), both skein's gohost/testsupport; the names
+// instance `opns`, made by the first start, claimed by go-sdk's BRC-104 client over the test's root key
+// (the claimer is root: a second claim and another key's registration are refused);
 // tm_opns and ls_opns registered with the overlay by the hex bodies deploy/README.md gives.
 //
 // Then the OpNS base end to end: the mainnet genesis (58b7558e) and the first mint's funding (0be75a1c),
@@ -62,11 +62,8 @@ import (
 	"github.com/shruggr/skein/gohost/testsupport/fixture"
 )
 
-// The handles: the instance the operator creates, and the one the host makes at a new home's first start.
-const (
-	instance     = "opns"
-	hostInstance = host.DefaultHostInstance
-)
+// instance: the names instance's handle, the one instance the host runs.
+const instance = names
 
 // The registrations' bodies as deploy/README.md gives them (dag-cbor hex): {topic: tm_opns, program:
 // opns.topic} and {service: ls_opns, program: opns.lookup}.
@@ -234,19 +231,36 @@ func (o *opnsHost) restart(t *testing.T) {
 	o.listening(t, o.addr)
 }
 
-// standUp: the binary built and run with the assembled image in the operator's order (deploy/README.md):
-// the first start (naming the network), the claim of the host instance, the
-// create, the two registrations. blocks: the transactions the chain proves, one regtest block each.
-func standUp(t *testing.T, blocks ...*transaction.Transaction) *opnsHost {
+// buildBinary: skein-opns built into dir, static.
+func buildBinary(t *testing.T, dir string) string {
 	t.Helper()
-	apps := sixApps(t)
-	dir := t.TempDir()
 	bin := filepath.Join(dir, "skein-opns")
 	build := exec.Command("go", "build", "-o", bin, ".")
 	build.Env = append(os.Environ(), "CGO_ENABLED=0")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("go build: %v\n%s", err, out)
 	}
+	return bin
+}
+
+// freeAddr: a loopback address nothing listens on.
+func freeAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	return ln.Addr().String()
+}
+
+// standUp: the binary built and run with the assembled image in the operator's order (deploy/README.md):
+// the first start (naming the network), the claim, the two registrations. blocks: the transactions the chain proves, one regtest block each.
+func standUp(t *testing.T, blocks ...*transaction.Transaction) *opnsHost {
+	t.Helper()
+	apps := sixApps(t)
+	dir := t.TempDir()
+	bin := buildBinary(t, dir)
 	if out, err := exec.Command(bin, "version").Output(); err != nil || !strings.HasPrefix(string(out), "skein-opns ") ||
 		!strings.Contains(string(out), kernelwasm.SHA256()) || !strings.Contains(string(out), "wazero") {
 		t.Fatalf("version: %v %s", err, out)
@@ -263,12 +277,7 @@ func standUp(t *testing.T, blocks ...*transaction.Transaction) *opnsHost {
 	img := filepath.Join(dir, "image")
 	assembleImage(t, img, apps)
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := ln.Addr().String()
-	ln.Close()
+	addr := freeAddr(t)
 	o := &opnsHost{bin: bin, home: filepath.Join(dir, "home"), addr: addr, arc: arc, root: newKey(t)}
 	o.runArgs = []string{"run", "-home", o.home, "-listen", addr, "-headers", tracks.URL(),
 		"-arc", arc.API.URL, "-arc-events", arc.Events.URL, "-image", "opns=" + img}
@@ -278,25 +287,26 @@ func standUp(t *testing.T, blocks ...*transaction.Transaction) *opnsHost {
 	p.listening(t, addr)
 	p.headersAt(t, len(blocks))
 	rc := goClient(o.root, addr)
-	if st, body := signed(t, rc, addr, "POST", hostInstance, "/kernel/claim", "application/octet-stream", claimBody); st != 200 {
+	if st, body := signed(t, rc, addr, "POST", instance, "/kernel/claim", "application/octet-stream", claimBody); st != 200 {
 		t.Fatalf("the claim: %d %s\n%s", st, body, p.logs())
 	}
-	if st, body := signed(t, rc, addr, "POST", hostInstance, "/host/create", "application/json", []byte(fmt.Sprintf(`{"handle":%q,"image":"opns"}`, instance))); st != 200 || !strings.Contains(body, `"running"`) {
-		t.Fatalf("create: %d %s\n%s", st, body, p.logs())
-	}
-	madeOrFail(t, addr, p)
-	creatorIsRoot(t, addr)
+	claimerIsRoot(t, addr)
+	registerBoth(t, rc, addr, p.logs)
+	return o
+}
 
+// registerBoth: root's two registrations with the overlay, by the hex bodies deploy/README.md gives.
+func registerBoth(t *testing.T, rc *authhttp.AuthFetch, addr string, logs func() string) {
+	t.Helper()
 	for i, want := range []string{registerHex, registerLookupHex} {
 		if got := hex.EncodeToString(dagcbor.MustEncode(apptest.OpnsRegistrations[i].Body)); got != want {
 			t.Fatalf("the README's body of %s: %s, the encoder's %s", apptest.OpnsRegistrations[i].Path, want, got)
 		}
 		b, _ := hex.DecodeString(want)
 		if st, body := signed(t, rc, addr, "POST", instance, apptest.OpnsRegistrations[i].Path, "application/octet-stream", b); st != 200 {
-			t.Fatalf("%s: %d %x\n%s", apptest.OpnsRegistrations[i].Path, st, body, p.logs())
+			t.Fatalf("%s: %d %x\n%s", apptest.OpnsRegistrations[i].Path, st, body, logs())
 		}
 	}
-	return o
 }
 
 func TestBinaryOpNS(t *testing.T) {
@@ -445,30 +455,13 @@ func do(t *testing.T, req *http.Request) (int, string) {
 	return resp.StatusCode, string(b)
 }
 
-// madeOrFail: the instance made, waited for until its card answers.
-func madeOrFail(t *testing.T, addr string, p *proc) {
-	t.Helper()
-	for end := time.Now().Add(30 * time.Second); ; time.Sleep(20 * time.Millisecond) {
-		resp, err := http.Get("http://" + addr + "/@" + instance + "/.well-known/skein")
-		if err == nil {
-			resp.Body.Close()
-			if resp.StatusCode == 200 {
-				return
-			}
-		}
-		if time.Now().After(end) {
-			t.Fatalf("%s not made within 30 s\n%s", instance, p.logs())
-		}
-	}
-}
-
-// creatorIsRoot: after the claim and the create by root — another key's claim of the host instance
-// finds no claim row (plain 404: the claim removed its own row), and another key's registration at `opns` is refused by the role (plain 403): the image grants no root, the creator
-// is root only by the create.
-func creatorIsRoot(t *testing.T, addr string) {
+// claimerIsRoot: after the claim — another key's claim finds no claim row (the claim removed its
+// own; the page's row at / is what is left at the path, and it takes no POST: plain 405), and another key's registration is refused by the role (plain 403): the image grants no
+// root, the claimer is root only by the claim.
+func claimerIsRoot(t *testing.T, addr string) {
 	t.Helper()
 	oc := goClient(newKey(t), addr)
-	if st, body, plain := plainAnswer(t, oc, addr, "POST", hostInstance, "/kernel/claim", "application/octet-stream", claimBody); !plain || st != 404 || !strings.Contains(body, "ERR_NOT_FOUND") {
+	if st, body, plain := plainAnswer(t, oc, addr, "POST", instance, "/kernel/claim", "application/octet-stream", claimBody); !plain || st != 405 {
 		t.Fatalf("a second claim: %d %s (plain %v)", st, body, plain)
 	}
 	b, _ := hex.DecodeString(registerHex)
@@ -486,7 +479,7 @@ type factCount struct {
 // opns/name/s's content the mint's output 2 ({txid: 32 bytes, internal order; vout}).
 func countFacts(t *testing.T, home, mint string, cs []factCount) {
 	t.Helper()
-	h, err := host.Start(context.Background(), host.Config{Home: home, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	h, err := host.Start(context.Background(), host.Config{Home: home, HostInstance: instance, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	if err != nil {
 		t.Fatal(err)
 	}

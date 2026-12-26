@@ -5,27 +5,29 @@
 // app, the OpNS app and the handles app (this repository's), the signer app and the messagebox app, from
 // the image this repository's deploy/README.md assembles.
 //
-//	skein-opns run [-home DIR] [-network N] [-listen ADDR] [-headers URL] [-arc URL -arc-events URL] [-image NAME=FOLDER …] [flags]
+//	skein-opns run [-home DIR] [-network N] [-listen ADDR] [-headers URL] [-arc URL -arc-events URL] [-image opns=FOLDER] [flags]
 //	skein-opns version                         what this binary is
 //
-// The instance is made by signed requests to the host instance (skein docs/HOST.md, "Making
-// instances"), which a new home's first start boots (`host`, born
-// unclaimed): run with -image opns=<image>, then, with the operator's wallet, claim it (POST
-// http://host.localhost:<port>/kernel/claim) and ask
-// POST /host/create {"handle": "opns", "image": "opns"}. The key that signed the create is root of the
-// instance; root registers tm_opns and ls_opns with the overlay (deploy/README.md).
+// The host runs one instance, the names instance `opns`. A new home's first start makes it from the image
+// -image opns=<folder> names, unclaimed; the operator's wallet claims it once (POST
+// http://opns.localhost:<port>/kernel/claim) and is its root; root registers tm_opns and ls_opns with the
+// overlay (deploy/README.md). In skein's terms it is the host instance (host.Config.HostInstance), booted
+// from the product's own image.
 package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"syscall"
@@ -35,6 +37,8 @@ import (
 	"github.com/shruggr/skein/gohost/host"
 	"github.com/shruggr/skein/gohost/hostflags"
 	"github.com/shruggr/skein/gohost/kernelwasm"
+	"github.com/shruggr/skein/gohost/store"
+	"github.com/shruggr/skein/gohost/store/pebble"
 
 	"github.com/shruggr/skein-messagebox/server/live"
 )
@@ -42,12 +46,14 @@ import (
 // stopGrace: how long a stop lets requests in flight finish before their connections are closed.
 const stopGrace = 10 * time.Second
 
+// names: the handle of the one instance this host runs, and the name -image gives its image.
+const names = "opns"
+
 const usage = `usage:
   skein-opns run [-home DIR] [flags]           serve this home (skein-opns run -h for the flags)
   skein-opns version                           print what this binary is
-make the instance: run with -image opns=<folder>, claim the host instance, and
-POST /host/create {"handle": "opns", "image": "opns"} to the host instance with a wallet
-(http://host.localhost:<port>); then register tm_opns and ls_opns (deploy/README.md)
+a new home: run with -image opns=<folder>, which makes the names instance; claim it with a wallet
+(POST http://opns.localhost:<port>/kernel/claim); then register tm_opns and ls_opns (deploy/README.md)
 `
 
 func main() { os.Exit(cli(os.Args[1:], os.Stdout, os.Stderr)) }
@@ -75,6 +81,43 @@ func cli(args []string, stdout, stderr io.Writer) int {
 // the network: a new home's first run names it (-network), and from then on the home's chain says it.
 func defaultHome() string { return hostflags.DefaultHome(".skein-opns") }
 
+// register: the stock flags on fl, but those that would choose another instance than the names instance or
+// give its image a second way (-host-instance, -host-image).
+func register(fl *flag.FlagSet) *hostflags.Run {
+	stock := flag.NewFlagSet("", flag.ContinueOnError)
+	r := hostflags.Register(stock, defaultHome())
+	stock.VisitAll(func(f *flag.Flag) {
+		switch f.Name {
+		case "host-instance", "host-image":
+			return
+		case "image":
+			f.Usage = "`opns=folder`: the names instance's image, which a new home's first start makes it from; not read once it is made"
+		}
+		fl.Var(f.Value, f.Name, f.Usage)
+	})
+	return r
+}
+
+// holdsNames: whether the home holds the names instance already. A home with no store yet: false, and
+// nothing is made in it.
+func holdsNames(home string) (bool, error) {
+	dir := filepath.Join(home, host.StoreDir)
+	if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	st, err := pebble.Open(dir, pebble.Options{})
+	if err != nil {
+		return false, fmt.Errorf("could not open %s (is another host running on this home?): %w", dir, err)
+	}
+	defer st.Close()
+	v, err := st.View(names)
+	if err != nil {
+		return false, err
+	}
+	defer v.Close()
+	return store.Made(v)
+}
+
 // run: the stock `skein run` (skein's gohost/cmd/skein/main.go run): the flags, the broadcaster, libp2p
 // (none without -p2p-listen), the host, the header follower; and the live channel. The mux and the stop
 // order are the accounts host's (1sat-accounts server/cmd/skein-accounts run): the host starts without a
@@ -83,7 +126,7 @@ func defaultHome() string { return hostflags.DefaultHome(".skein-opns") }
 func run(args []string, stderr io.Writer) int {
 	fl := flag.NewFlagSet("run", flag.ContinueOnError)
 	fl.SetOutput(stderr)
-	r := hostflags.Register(fl, defaultHome())
+	r := register(fl)
 	if err := fl.Parse(args); err != nil {
 		return 2
 	}
@@ -99,6 +142,17 @@ func run(args []string, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintf(stderr, "skein-opns run: %v\n", err)
 		return 2
+	}
+	if r.Images[names] == "" { // with no image named, the host would make the instance from skein's stock one
+		made, err := holdsNames(r.Home)
+		if err != nil {
+			log.Error("not started", "error", err)
+			return 1
+		}
+		if !made {
+			fmt.Fprintf(stderr, "skein-opns run: the home %s has no names instance yet: name its image folder with -image opns=<folder>\n", r.Home)
+			return 2
+		}
 	}
 
 	sig := make(chan os.Signal, 2)
@@ -129,6 +183,7 @@ func run(args []string, stderr io.Writer) int {
 	svc := live.New(live.Config{Log: log})
 	cfg := r.Config(log)
 	cfg.Listen = "" // this binary serves its own listener
+	cfg.HostInstance, cfg.HostImage, cfg.Images = names, r.Images[names], nil
 	cfg.Services = append(cfg.Services, svc.Service())
 	if bc != nil {
 		cfg.Services = append(cfg.Services, bc.Service())

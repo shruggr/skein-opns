@@ -125,10 +125,11 @@ It installs beside `opns` and the signer app.
 ## The host
 
 `server/` is the OpNS host, the binary `skein-opns`: skein's host with the stock `skein run` flags and
-the messagebox's live channel (`server/README.md`). `image/` is the template of its one image, `opns`: skein's default
+the messagebox's live channel (`server/README.md`). `image/` is the template of its one image, the names instance `opns`'s: skein's default
 rows, installing `apps/chain`, `apps/overlay`, `apps/opns`, `apps/signer`, `apps/handles` and
 `apps/messagebox`, and three rows of its own: the page at `/`, the manifest and the resolver. `deploy/README.md` assembles the image,
-starts the binary, and makes and registers the instance. The public front (TLS, the host name) is the
+starts the binary (a new home's first start makes the names instance, the only one it runs), and claims and
+registers it. The public front (TLS, the host name) is the
 operator's.
 
 ## Build

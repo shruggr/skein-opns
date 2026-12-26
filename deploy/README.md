@@ -1,6 +1,7 @@
 # Standing an OpNS host up
 
-The OpNS host is one binary, `skein-opns` (`../server`), and one image, `opns`, assembled from this
+The OpNS host is one binary, `skein-opns` (`../server`), running one instance, the names instance `opns`,
+made from one image assembled from this
 repository's template `../image/etc`:
 
 - `routes.json`: skein's default kernel rows (`images/default/etc/routes.json`): root's kernel operations
@@ -62,7 +63,7 @@ The repositories take each other by local paths: skein's `next` at `../wt-skein-
    files (the host refuses symbolic links inside an image). Nothing key-derived is written.
    - `config.handles.domain` is required: without it a registration, a resolution and the manifest answer
      an error (500). Others resolve `name@D` through `https://D/manifest.json`, so `D` must reach this
-     instance (step 10). Optional beside it: `origin` (the instance's public URL, default `https://D`),
+     instance (step 9). Optional beside it: `origin` (the instance's public URL, default `https://D`),
      `messagebox` (default `<origin>/messagebox`), and `name`, `note`, `icon` for the manifest's
      `metanet.trust`.
    - `config.messagebox.hosted`: the fact whose presence hosts a key, `handles/key/<key hex>`: the key itself
@@ -73,37 +74,34 @@ The repositories take each other by local paths: skein's `next` at `../wt-skein-
 4. Copy the binary and `I` next to each other: `~/skein-opns/skein-opns`, `~/skein-opns/image`.
 5. The home needs nothing before the first start. The first start makes `H` (`store/`, and `master.key`,
    mode 0600: every instance's key is derived from it; back it up as a wallet, never copy it anywhere
-   else), the chain on network `main`, and one instance, `host`, unclaimed. Start it
+   else), the chain on network `main`, and the names instance `opns` from the image, unclaimed. Start it
    (by hand the first time, or with the unit in section 3):
    ```sh
    ~/skein-opns/skein-opns run -home ~/.skein-opns/mainnet -network main -listen 127.0.0.1:8082 \
      -headers http://127.0.0.1:3011 -arc https://arcade.1sat.app -arc-events https://arcade.1sat.app \
      -image opns=$HOME/skein-opns/image
    ```
+   - `-image opns=<folder>`: the names instance's image. A home that has no names instance yet is not
+     started without it; it is not read once the instance is made.
    - `-headers`: a chaintracks service, the URL under which its `/v2/...` paths are served. The follower
      fills the chain's headers from block 0, then follows the tip; it logs `headers: filled … tip=<height>`.
    - `-arc` and `-arc-events`: the Arcade every transaction the chain holds unproven is sent to, and its
      status stream; they go together. The callback token is derived from `master.key` (`-arc-token`
      names one instead).
    - No `-p2p-*` flag: no libp2p.
-6. Claim the host instance with the operator's wallet, on the box, before anything in front points at the
+6. Claim the names instance with the operator's wallet, on the box, before anything in front points at the
    host (the first claimant is its root). With 1sat-sdk's CLI wallet (the claim's body is
    dag-cbor `{}`, hex `a0`):
    ```sh
-   1sat authfetch POST http://host.localhost:8082/kernel/claim --body-hex a0
+   1sat authfetch POST http://opns.localhost:8082/kernel/claim --body-hex a0
    ```
    The answer is 200, dag-cbor `{done: {root: <the wallet's key>}}` (printed as hex). Any later claim is
-   refused.
-7. Make the instance, with the same wallet:
-   ```sh
-   1sat authfetch POST http://host.localhost:8082/host/create --body '{"handle":"opns","image":"opns"}'
-   ```
-   The answer is 200 `{"handle":"opns","state":"running"}`: the wallet's key is root of `opns`. A client
+   refused. The wallet's key is root of `opns`. A client
    names an instance by its host name (`<handle>.localhost`): the wallet's client shakes hands at the
    URL's origin.
    The instance is born trusting this host's broadcaster to tell it of rejected transactions. One made
    before the host did that needs the grant of skein's `docs/HOST.md`, "The broadcaster's key".
-8. Register the topic manager and the lookup service with the overlay, with the same wallet. The bodies
+7. Register the topic manager and the lookup service with the overlay, with the same wallet. The bodies
    are dag-cbor `{topic: "tm_opns", program: "opns.topic"}` and `{service: "ls_opns", program:
    "opns.lookup"}`:
    ```sh
@@ -115,8 +113,8 @@ The repositories take each other by local paths: skein's `next` at `../wt-skein-
    Each answer is 200, dag-cbor `{fn, result: {…, active: true}}`. A registration is a fact of the
    instance: it is made once, and a restart keeps it. These two are all that is registered by hand: the
    signer, handles and messagebox apps need none (their rows and the handles app's approval at the signer
-   come with the install). A claim or a create makes no registration.
-9. Check it:
+   come with the install). A claim makes no registration.
+8. Check it:
    ```sh
    curl -s http://127.0.0.1:8082/@opns/overlay/listTopicManagers
    curl -s -X POST -H 'content-type: application/json' http://127.0.0.1:8082/@opns/overlay/lookup \
@@ -131,11 +129,16 @@ The repositories take each other by local paths: skein's `next` at `../wt-skein-
    populated: the instance holds nothing until the genesis and the mints are submitted to
    `POST /overlay/submit` (header `x-topics: tm_opns`, body a BEEF).
    The whole history is given to it by `opns-fill` (`server/README.md`, "The history fill").
-10. The front is the operator's: TLS for the public host name to `127.0.0.1:8082`, the `Host` header kept.
+9. The front is the operator's: TLS for the public host name to `127.0.0.1:8082`, the `Host` header kept.
     A host name whose first label is `opns` reaches the instance; another name needs
     `-host-name <name>=opns` on the run (so `-host-name D=opns` when `D` itself points here). A path `/@<handle>/…` names any instance whatever the host name.
     The messagebox's live channel is Socket.IO at `/socket.io/` on the same listener, long-polling first,
     then a WebSocket: the front must pass the upgrade and not time out an idle socket.
+
+### A home made before this
+
+A home with a `host` instance, `opns` created through it, is started with the same line and needs no claim:
+`opns` runs as it was, with the root it has. `host` is not run; its data stays in the store.
 
 ### An instance made from an earlier image
 
@@ -195,7 +198,7 @@ home's network; on a home with a chain it must be that chain's (it is). The bina
 SIGTERM (a second signal exits at once).
 
 `server/cmd/skein-opns` `TestBinaryOpNS` and `TestBinaryHandles` stand a host up the same way (the image assembled as in step 3,
-the claim, the create, the two registration bodies above) against a stand-in chaintracks service and a
+the claim, the two registration bodies above) against a stand-in chaintracks service and a
 stand-in Arcade. The first proves the genesis and the first mint admitted, the mint broadcast, both reads and
 the page served at the root (a stand-in `www`); the second a name's registration, its certificate, its messages
 and what `resolve` answers as the name moves.

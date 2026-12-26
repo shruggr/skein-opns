@@ -9,34 +9,36 @@ instance runs six apps from one image (`../image`, assembled as `../deploy/READM
 a name's registration) and the messagebox app (skein-messagebox).
 
 ```
-skein-opns run [-home DIR] [-network N] [-listen ADDR] [-headers URL] [-arc URL -arc-events URL] [-image NAME=FOLDER …] [flags]
+skein-opns run [-home DIR] [-network N] [-listen ADDR] [-headers URL] [-arc URL -arc-events URL] [-image opns=FOLDER] [flags]
 skein-opns version
 ```
 
 `run` takes the stock `skein run` flags, registered from skein's `gohost/hostflags` as the stock binary
-registers them (`skein-opns run -h` lists them). The home defaults to `SKEIN_HOME`, else `~/.skein-opns`; a
+registers them, without `-host-instance` and `-host-image` (`skein-opns run -h` lists them). The home defaults to `SKEIN_HOME`, else `~/.skein-opns`; a
 deployment names its network's folder under it (`-home ~/.skein-opns/mainnet`). `-headers` names the
 chaintracks service the chain's headers come from; `-arc` and `-arc-events` the Arcade every transaction
 the chain holds unproven is sent to and its status stream. No libp2p unless `-p2p-listen` is given.
 
-There is no `create`: the instance is made by signed requests to the HOST INSTANCE (skein
-`docs/HOST.md`, "Making instances"), which a new home's first `run` boots as `host`. It is born
+The host runs one instance, the names instance `opns`. A new home's first `run` makes it, from the image
+folder `-image opns=<folder>` names (a home without it is not started without that flag). It is born
 unclaimed: the first signed caller of its `/kernel/claim` is its root.
+
+A home made before this, with a `host` instance and `opns` created through it, starts the same way: `opns`
+runs as it was, its root unchanged and nothing to claim; `host` is not run, and its data stays in the store.
 
 ## Standing it up, in order
 
 1. `skein-opns run -home H -network N -image opns=<image> …`: the first run makes the home (`store/`,
    `master.key`), its chain on network `N` (`main`, `test` or `regtest`: a new home must name it; later
-   runs may leave it out) and the host instance. The image folder is read only when the instance is
+   runs may leave it out) and the names instance. The image folder is read only when the instance is
    made.
-2. With your wallet (for example `1sat authfetch`), claim the host instance, `POST
-   http://host.localhost:<port>/kernel/claim` (body dag-cbor `{}`, hex `a0`), then `POST
-   http://host.localhost:<port>/host/create` with `{"handle": "opns", "image": "opns"}`.
+2. With your wallet (for example `1sat authfetch`), claim it: `POST
+   http://opns.localhost:<port>/kernel/claim` (body dag-cbor `{}`, hex `a0`).
 3. Register the topic and the lookup with the overlay: `POST http://opns.localhost:<port>/overlay/register`
    and `/overlay/registerLookup`, signed by the same wallet (`../deploy/README.md` gives the bodies).
 
-**Root.** Your wallet's key is root of `host` (by the claim) and of `opns` (by the create).
-Claim `host` before the host can be reached by anyone else (`run` listens on 127.0.0.1 by default).
+**Root.** Your wallet's key is root of `opns`, by the claim.
+Claim it before the host can be reached by anyone else (`run` listens on 127.0.0.1 by default).
 
 ## Build and test
 
@@ -52,7 +54,7 @@ SKEIN_OVERLAY_DIR=<skein-overlay> SKEIN_SIGNER_DIR=<skein-signer> SKEIN_MESSAGEB
 
 `TestBinaryOpNS` builds the binary and stands an OpNS host up as `../deploy/README.md` tells an operator,
 against a stand-in chaintracks service and a stand-in Arcade (skein's `gohost/testsupport`): the image
-assembled, the host instance claimed, the instance created, the creator root (a second claim and another
+assembled, the names instance made by the first start and claimed, the claimer root (a second claim and another
 key's registration refused), the topic and the lookup registered; the mainnet genesis and the first mint
 (this repository's `src/fixtures/opns`, their parents proven by test blocks the follower takes) admitted,
 the mint broadcast, the lookup's reads answered (name, mine, the bulk spender), the outpoint route
@@ -65,7 +67,11 @@ decrypted by go-sdk; the same request again; a message accepted, listed and push
 to a key not hosted refused; an edited profile, a transfer to another owner, a rejected publish, each with
 what `resolve` answers; a restart; the facts counted in the home.
 
-Both need `SKEIN_OVERLAY_DIR` (a skein-overlay folder), `SKEIN_SIGNER_DIR` (a skein-signer folder) and
+`TestOldHome` makes a home the old way with skein's stock host and starts the binary on it: `opns` answers, its
+root is still root, `host` is not served and its data is unchanged. `TestNewHomeNeedsTheImage` (no variables
+needed) starts a home that has no names instance without `-image`: a usage error.
+
+The tests that assemble the image need `SKEIN_OVERLAY_DIR` (a skein-overlay folder), `SKEIN_SIGNER_DIR` (a skein-signer folder) and
 `SKEIN_MESSAGEBOX_DIR` (a skein-messagebox folder with `zig-out/dist/messagebox`) (one unset: skipped), and this
 repository's `zig-out/dist/opns` and `zig-out/dist/handles` (`zig build dist`). The chain app is `SKEIN_CHAIN_DIR` when set, else skein's
 committed copy.
