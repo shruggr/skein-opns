@@ -1,7 +1,7 @@
 # skein-opns
 
 OpNS on skein next. The app `handles` (0.1.0, `handles/`) registers a name as a handle of the site. The app
-`opns` (0.6.1) is a topic manager and a lookup service that skein-overlay's
+`opns` (0.7.0) is a topic manager and a lookup service that skein-overlay's
 overlay app runs, and the page that reads them, for the one mainnet OpNS tree (genesis
 `58b7558ea379f24266c7e2f5fe321992ad9a724fd7a87423ba412677179ccb25_0`): the mint tree, and every name
 it mints followed from its mint forward.
@@ -39,7 +39,10 @@ programs with the overlay as `<app>.<program>`:
     spent outpoint's own fact);
   - `opns/listed/<name>`: an outpoint the name landed in whose script is an OrdLock v2 listing
     (`src/ordlock.zig`); nothing is stated when a listing ends (it is live while unspent in the topic);
-  - `opns/mine/<prefix>`: the mine's outpoint as it stands now (`opns/mine` for the root).
+  - `opns/mine/<prefix>`: the mine's outpoint as it stands now (`opns/mine` for the root);
+  - `opns/market/fee/<txid hex>.<vout>` (`src/market.zig`), another shape, `{satoshis, listing: "<txid
+    hex>.<vout>"}`: an output, of a transaction that moved a name, paying the marketplace fee key of
+    `listing`, the outpoint the name was spent from (below, "The marketplace fee").
 
   It states them only when an output of `tm_opns` is admitted, and writes nothing on a spend or a
   rollback. A version counts when the overlay's `overlay/admit/tm_opns/<txid>` of its transaction is
@@ -75,7 +78,7 @@ programs with the overlay as `<app>.<program>`:
   `{"status": "error", "message": "no name at <outpoint>"}` for an outpoint no name was in (a
   funding output, a mine, a burner's output), a rolled-back landing, or a path that names no
   outpoint. CORS is the host's (every answer of its front carries it).
-- **`page`** (`src/page.zig`). Two reads: `output`, the outpoint route above (row `{kind: read, path:
+- **`page`** (`src/page.zig`). The marketplace fee's rate (a request and a read: below), and two reads: `output`, the outpoint route above (row `{kind: read, path:
   /opns/output/, prefix: true, role: anyone, handler: opns.page.output}`; the work is
   `lookup.zig`'s `outputAnswer`), and `get`, the 1sat.name page: a read serving the files of the app's install under
   `www` with skein-sdk's `files.serve` (index, ETag, 301 for a directory without its `/`, 404; no
@@ -89,6 +92,15 @@ programs with the overlay as `<app>.<program>`:
   profile}`, `profile` the published `{identity: 33 bytes, domain, name?, avatar?}` checked against the coin the
   name's satoshi came from, or null (a mint's output, a plain transfer, a profile that fails the check). It
   writes nothing and says nothing of where the name is now.
+- **The marketplace fee** (`src/market.zig`): what a buyer pays this instance beside the price, in the purchase.
+  - The rate: `POST /opns/market/rate {"rate": <basis points>}` (JSON, signed by root; 500 is 5%, 0 ends the
+    fee) states `opns/market/rate` `{rate}` and answers `{"rate": n}`; a body with no whole number, zero or
+    above, is 400. `GET /opns/market`, anyone: `{"rate": n}`, 0 when never set.
+  - Where it is paid: the P2PKH of the listing's FEE KEY, the instance's identity key's child (BRC-42) under
+    `[1, "opns market fee"]`, key ID the listing's outpoint `<txid hex>.<vout>`, counterparty `anyone`. The page
+    derives the public key; only the instance's key has the private one.
+  - What was paid: the lookup states each such output when the name's landing is admitted, whatever the amount.
+    It does not read the rate and refuses nothing.
 - `src/contract.zig`: the tree's constants (genesis, difficulty, contract prefix) and the decoder.
 - `src/fixtures/opns/`: 33 mainnet transactions (see its `SOURCE`); `src/fixtures/ordlock/`: the
   OrdLock v2 listing vector; `src/fixtures/handles/`: a mint paid to a published test key (its `SOURCE`).

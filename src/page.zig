@@ -1,11 +1,17 @@
 //! page: the 1sat.name page as the opns app's third program (skein next). A program of the step model
-//! (`sk.program`) with two reads, `fn (r: *sk.Read, req: sk.Request)`, the request's fields and the
-//! row that matched (`r.row`):
+//! (`sk.program`) with three reads, `fn (r: *sk.Read, req: sk.Request)`, the request's fields and the
+//! row that matched (`r.row`), and one request:
 //!
 //!   output  the outpoint route `GET /opns/output/<txid hex>.<vout>` (the app's row {kind: "read",
 //!           path: "/opns/output/", prefix: true, role: "anyone", handler: "opns.page.output"}):
 //!           `{"name", "origin"}` from the lookup's fact `opns/output/<outpoint>`, or 404; the work is
 //!           lookup.zig's `outputAnswer`, beside the facts it reads
+//!   market  `GET /opns/market` (the app's row {kind: "read", path: "/opns/market", role: "anyone",
+//!           handler: "opns.page.market"}): `{"rate": n}`, the marketplace fee in basis points, 0 when
+//!           never set (market.zig)
+//!   setRate the class behind root's `POST /opns/market/rate` (the row {kind: "request", path:
+//!           "/opns/market/rate", role: "root", door: "kernel.brc104", handler: "opns.page.setRate"}):
+//!           states `opns/market/rate` (market.zig)
 //!   get     the handler of the read rows that serve the page. It
 //! answers the file from the app's own install, the directory at the path `opns/app`, with the SDK's
 //! `files.serve` under the row's `root` (`www`), read by path through the read's context, as the
@@ -21,7 +27,7 @@
 //! deep link is the index, `files.serve` has no fallback), copied into `www` of the app's install. The
 //! overlay's exact rows (`/overlay/...`) win over the root row's prefix.
 //!
-//! A read: it writes nothing, and nothing is logged. No install at `opns/app`: every path is a 404.
+//! A read writes nothing, and nothing is logged. No install at `opns/app`: every path is a 404.
 //! What `files.serve` answers (index, a relative 301 for a directory without its `/`, ETag, 404, 405)
 //! is skein-sdk's `lib/files.zig`.
 const std = @import("std");
@@ -29,6 +35,7 @@ const cbor = @import("cbor");
 const sk = @import("sk");
 const files = @import("files");
 const opns_lookup = @import("lookup.zig");
+const opns_market = @import("market.zig");
 
 const Value = cbor.Value;
 
@@ -36,7 +43,27 @@ const Value = cbor.Value;
 pub const INSTALL = "opns/app";
 
 pub fn main() u8 {
-    return sk.program(.{ .functions = .{ .get = get, .output = output } });
+    return sk.program(.{
+        .classes = .{ .setRate = sk.Class(None, .{ .start = setRate }) },
+        .functions = .{ .get = get, .output = output, .market = market },
+    });
+}
+
+/// The class `setRate` ends in one step: no fields.
+const None = struct {};
+
+/// Root's request: the marketplace fee's rate (market.zig `setRate`).
+fn setRate(_: *None, in: sk.Arrival, s: *sk.Step) anyerror!sk.Next {
+    const req = switch (in.kind) {
+        .request => |r| r,
+        else => return sk.report("setRate: a request row's class"),
+    };
+    return s.done(try opns_market.setRate(s, req.body));
+}
+
+/// The read: the marketplace fee's rate (market.zig `market`).
+fn market(r: *sk.Read, _: sk.Request) anyerror!Value {
+    return opns_market.market(r);
 }
 
 /// The read: the outpoint route's answer (lookup.zig `outputAnswer`).

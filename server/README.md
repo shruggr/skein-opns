@@ -67,6 +67,11 @@ decrypted by go-sdk; the same request again; a message accepted, listed and push
 to a key not hosted refused; an edited profile, a transfer to another owner, a rejected publish, each with
 what `resolve` answers; a restart; the facts counted in the home.
 
+`TestBinaryMarketFee` stands the same host up and sets the marketplace fee's rate (another key's request
+refused), then moves that name twice, once with a fee output whose key go-sdk derives from the card's identity
+and once without: the home holds one `opns/market/fee/` fact, of that output. `TestMarketFeeKey` (no variables
+needed) checks go-sdk's derivation against the vector `test.zig` and the page's tests check too.
+
 `TestOldHome` makes a home the old way with skein's stock host and starts the binary on it: `opns` answers, its
 root is still root, `host` is not served and its data is unchanged. `TestNewHomeNeedsTheImage` (no variables
 needed) starts a home that has no names instance without `-image`: a usage error.

@@ -1,7 +1,7 @@
 {
   "kind": "app",
   "name": "opns",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "programs": {
     "topic": "bin/topic.wasm",
     "lookup": "bin/lookup.wasm",
@@ -25,7 +25,20 @@
       "prefix": true,
       "role": "anyone",
       "handler": "opns.page.output"
+    },
+    {
+      "kind": "request",
+      "path": "/opns/market/rate",
+      "role": "root",
+      "door": "kernel.brc104",
+      "handler": "opns.page.setRate"
+    },
+    {
+      "kind": "read",
+      "path": "/opns/market",
+      "role": "anyone",
+      "handler": "opns.page.market"
     }
   ],
-  "description": "OpNS, the mainnet name tree (genesis 58b7558ea379f24266c7e2f5fe321992ad9a724fd7a87423ba412677179ccb25_0) and every name it mints, followed from its mint forward, as a topic manager and a lookup service the overlay app runs. Install it beside the chain app and the overlay app. Root registers them with /overlay/register {topic: tm_opns, program: opns.topic} and /overlay/registerLookup {service: ls_opns, program: opns.lookup}. The topic admits the genesis's output 0; for a transaction spending a mine (the genesis output, or output 0 or 1 of a transaction the topic took as a mint) outputs 0, 1, 2, the mine retained; for a name spent, the 1-satoshi output its satoshi lands on (BRC-159), else nothing (burned). The lookup states opns/name/<name> (the origin), opns/origin/<origin> (where the name is, a version per landing), opns/output/<outpoint> (its origin and the name: {txid, vout, name}, the name carried forward at a transfer), opns/listed/<name> (an OrdLock v2 listing it landed in, live while unspent in the topic) and opns/mine/<prefix> (the root: opns/mine), each {txid, vout}. It answers {type: name | mine, name}, {type: listed, before?, limit?} and {type: spender, outpoints: [<txid hex>.<vout>, ...]} (per asked outpoint a counting transaction of the topic spends, in the order asked: that spender at the index of its input spending it; the caller matches by the BEEF's last transaction's inputs[outputIndex]) through /overlay/lookup. The call function opns.profile.published {outpoint: <txid hex>.<vout>} (unnamed, for another app of the instance; it writes nothing) answers null when no admitted name output is there, else {name, profile}: the checked published profile {identity, domain, name?, avatar?} of the output's script, or null. The program page answers GET /opns/output/<txid hex>.<vout> with JSON {name, origin: <txid hex>.<vout>} from that outpoint's opns/output while its transaction is admitted (also after the name left it), else 404 {status: error, message}; and it serves the 1sat.name page (1sat-name frontend built, in www of the install) at /opns; an image puts it at the instance root with a read row {path: /, prefix: true, handler: opns.page.get, root: www}."
+  "description": "OpNS, the mainnet name tree (genesis 58b7558ea379f24266c7e2f5fe321992ad9a724fd7a87423ba412677179ccb25_0) and every name it mints, followed from its mint forward, as a topic manager and a lookup service the overlay app runs. Install it beside the chain app and the overlay app. Root registers them with /overlay/register {topic: tm_opns, program: opns.topic} and /overlay/registerLookup {service: ls_opns, program: opns.lookup}. The topic admits the genesis's output 0; for a transaction spending a mine (the genesis output, or output 0 or 1 of a transaction the topic took as a mint) outputs 0, 1, 2, the mine retained; for a name spent, the 1-satoshi output its satoshi lands on (BRC-159), else nothing (burned). The lookup states opns/name/<name> (the origin), opns/origin/<origin> (where the name is, a version per landing), opns/output/<outpoint> (its origin and the name: {txid, vout, name}, the name carried forward at a transfer), opns/listed/<name> (an OrdLock v2 listing it landed in, live while unspent in the topic) and opns/mine/<prefix> (the root: opns/mine), each {txid, vout}; and opns/market/fee/<txid hex>.<vout> {satoshis, listing: <txid hex>.<vout>} for each output of a transaction moving a name that pays the marketplace fee key of the outpoint the name was spent from (P2PKH of the instance identity key's child under [1, opns market fee], key ID that outpoint, counterparty anyone), whatever the amount. It answers {type: name | mine, name}, {type: listed, before?, limit?} and {type: spender, outpoints: [<txid hex>.<vout>, ...]} (per asked outpoint a counting transaction of the topic spends, in the order asked: that spender at the index of its input spending it; the caller matches by the BEEF's last transaction's inputs[outputIndex]) through /overlay/lookup. The call function opns.profile.published {outpoint: <txid hex>.<vout>} (unnamed, for another app of the instance; it writes nothing) answers null when no admitted name output is there, else {name, profile}: the checked published profile {identity, domain, name?, avatar?} of the output's script, or null. The program page answers GET /opns/output/<txid hex>.<vout> with JSON {name, origin: <txid hex>.<vout>} from that outpoint's opns/output while its transaction is admitted (also after the name left it), else 404 {status: error, message}; it answers GET /opns/market with JSON {rate: n}, the marketplace fee in basis points (0 when never set), which root sets with a signed POST /opns/market/rate {rate: n} (JSON; states opns/market/rate {rate}; 0 ends the fee); and it serves the 1sat.name page (1sat-name frontend built, in www of the install) at /opns; an image puts it at the instance root with a read row {path: /, prefix: true, handler: opns.page.get, root: www}."
 }

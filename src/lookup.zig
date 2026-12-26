@@ -21,6 +21,9 @@
 //!                                  from it (output 0: the mine restated; output 1: the child mine)
 //!   opns/mine                      the root mine (the empty prefix; a fact name has no empty segment):
 //!                                  the genesis's output 0, then output 0 of each mint from the root
+//!   opns/market/fee/<txid hex>.<vout>
+//!                                  an output paying the marketplace fee key of the outpoint a name was
+//!                                  spent from, `{satoshis, listing}` (not an outpoint record): market.zig
 //!
 //! `<txid hex>` is display order. It states only on `outputAdmittedByTopic` of tm_opns (a restore is
 //! told as an admission again and states the same content again); it writes nothing on a spend or a
@@ -68,6 +71,7 @@ const topic = @import("topic");
 const contract = @import("contract.zig");
 const rule = @import("rule.zig");
 const ordlock = @import("ordlock.zig");
+const market = @import("market.zig");
 
 const Value = cbor.Value;
 const Allocator = std.mem.Allocator;
@@ -215,7 +219,8 @@ fn enter(a: Allocator, svc: *Service, ev: lookup.Admitted, origin: Outpoint, nam
 /// An output tm_opns admitted. The genesis's output 0: the root mine. Of a mint (its admit fact
 /// retains a coin): output 0 or 1 a mine, output 2 a new name (output 1's domain) and its origin.
 /// Any other: where a spent name coin landed (the coin among those the topic removed whose count lands
-/// here); its `opns/output` names the origin and the name, carried forward. Outputs of a mint that do
+/// here); its `opns/output` names the origin and the name, carried forward, and what the transaction
+/// paid to the fee key of that coin is stated (market.zig). Outputs of a mint that do
 /// not decode as the tree's state
 /// nothing; the call does not fail.
 fn admitted(a: Allocator, svc: *Service, ev: lookup.Admitted) anyerror!void {
@@ -252,6 +257,7 @@ fn admitted(a: Allocator, svc: *Service, ev: lookup.Admitted) anyerror!void {
         if (to != ev.vout) continue;
         const p = ev.tx.inputs[i].previous_outpoint;
         const from = (try outputOf(try svc.latest(try outputName(a, .{ .txid = p.txid.bytes, .vout = p.index })))) orelse return;
+        try market.record(a, svc, ev.tx, ev.txid, .{ .txid = p.txid.bytes, .vout = p.index });
         return enter(a, svc, ev, from.origin, from.name);
     }
 }
@@ -525,7 +531,7 @@ pub fn outputAnswer(cx: anytype, req: sk.Request) !Value {
 }
 
 pub fn metadata(_: Allocator, _: []const u8) anyerror!lookup.Metadata {
-    return .{ .name = "OpNS", .short_description = "OpNS: where a name is now, which names are listed, and which mine to mine a name from", .version = "0.6.1" };
+    return .{ .name = "OpNS", .short_description = "OpNS: where a name is now, which names are listed, and which mine to mine a name from", .version = "0.7.0" };
 }
 
 pub fn documentation(_: Allocator, _: []const u8) anyerror![]const u8 {

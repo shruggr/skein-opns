@@ -22,6 +22,7 @@ const ordlock = @import("src/ordlock.zig");
 const bind = @import("src/bind.zig");
 const opns_page = @import("src/page.zig");
 const opns_profile = @import("src/profile.zig");
+const opns_market = @import("src/market.zig");
 
 test {
     _ = opns_page; // the page's read: its tests in src/page.zig
@@ -754,14 +755,14 @@ test "metadata and documentation of both programs through the contracts" {
     try arg.put("topic", cbor.string(TOPIC));
     const md = try topic.handle(&k, opns_topic, "metadata", arg.value());
     try testing.expectEqualStrings("OpNS", Value.str(md.get("name")).?);
-    try testing.expectEqualStrings("0.6.1", Value.str(md.get("version")).?);
+    try testing.expectEqualStrings("0.7.0", Value.str(md.get("version")).?);
     const doc = try topic.handle(&k, opns_topic, "documentation", arg.value());
     try testing.expect(std.mem.indexOf(u8, Value.str(doc.get("documentation")).?, "tm_opns") != null);
     var sarg = cbor.MapBuilder.init(a);
     try sarg.put("service", cbor.string(SERVICE));
     const lmd = try lookup.handle(&k, opns_lookup, "metadata", sarg.value());
     try testing.expectEqualStrings("OpNS", Value.str(lmd.get("name")).?);
-    try testing.expectEqualStrings("0.6.1", Value.str(lmd.get("version")).?);
+    try testing.expectEqualStrings("0.7.0", Value.str(lmd.get("version")).?);
     const ldoc = try lookup.handle(&k, opns_lookup, "documentation", sarg.value());
     try testing.expect(std.mem.indexOf(u8, Value.str(ldoc.get("documentation")).?, "ls_opns") != null);
 }
@@ -978,14 +979,14 @@ test "query: not a map, an unknown type, a name not a string, a listed query's b
     }
 }
 
-test "manifest: the app opns, its programs topic, lookup, page and profile at bin/*.wasm, two read rows (/opns for the page, /opns/output/ for the outpoint route), no types, no services" {
+test "manifest: the app opns, its programs topic, lookup, page and profile at bin/*.wasm, four rows (the reads /opns for the page, /opns/output/ for the outpoint route and /opns/market for the fee rate; root's request /opns/market/rate), no types, no services" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const j = try std.json.parseFromSliceLeaky(std.json.Value, a, @embedFile("etc/app.json"), .{});
     try testing.expectEqualStrings("app", j.object.get("kind").?.string);
     try testing.expectEqualStrings("opns", j.object.get("name").?.string);
-    try testing.expectEqualStrings("0.6.1", j.object.get("version").?.string);
+    try testing.expectEqualStrings("0.7.0", j.object.get("version").?.string);
     const ps = j.object.get("programs").?.object;
     try testing.expectEqual(@as(usize, 4), ps.count());
     try testing.expectEqualStrings("bin/topic.wasm", ps.get("topic").?.string);
@@ -993,7 +994,7 @@ test "manifest: the app opns, its programs topic, lookup, page and profile at bi
     try testing.expectEqualStrings("bin/page.wasm", ps.get("page").?.string);
     try testing.expectEqualStrings("bin/profile.wasm", ps.get("profile").?.string);
     const rs = j.object.get("routes").?.array.items;
-    try testing.expectEqual(@as(usize, 2), rs.len);
+    try testing.expectEqual(@as(usize, 4), rs.len);
     const r = rs[0].object;
     try testing.expectEqualStrings("read", r.get("kind").?.string);
     try testing.expectEqualStrings("/opns", r.get("path").?.string);
@@ -1009,6 +1010,19 @@ test "manifest: the app opns, its programs topic, lookup, page and profile at bi
     try testing.expect(o.get("prefix").?.bool);
     try testing.expectEqualStrings("anyone", o.get("role").?.string);
     try testing.expectEqualStrings("opns.page.output", o.get("handler").?.string);
+    const set = rs[2].object;
+    try testing.expectEqual(@as(usize, 5), set.count());
+    try testing.expectEqualStrings("request", set.get("kind").?.string);
+    try testing.expectEqualStrings("/opns/market/rate", set.get("path").?.string);
+    try testing.expectEqualStrings("root", set.get("role").?.string);
+    try testing.expectEqualStrings("kernel.brc104", set.get("door").?.string);
+    try testing.expectEqualStrings("opns.page.setRate", set.get("handler").?.string);
+    const mk_ = rs[3].object;
+    try testing.expectEqual(@as(usize, 4), mk_.count());
+    try testing.expectEqualStrings("read", mk_.get("kind").?.string);
+    try testing.expectEqualStrings("/opns/market", mk_.get("path").?.string);
+    try testing.expectEqualStrings("anyone", mk_.get("role").?.string);
+    try testing.expectEqualStrings("opns.page.market", mk_.get("handler").?.string);
     try testing.expect(j.object.get("types") == null);
     try testing.expect(j.object.get("services") == null);
 }
@@ -2313,4 +2327,162 @@ test "published: two names spent in one transaction: each output's profile is ch
     try testing.expectEqualSlices(u32, &.{ 0, 1 }, p.removed);
     try expectProfile(&k, outAt(t1, 0), "s", 7);
     try expectProfile(&k, outAt(t1, 1), "j", 8);
+}
+
+// --- the marketplace fee (src/market.zig) ---
+
+/// The vector's instance: its private key the byte 0x11, 32 times.
+const fee_instance = "034f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa";
+
+fn unhex(comptime hex: []const u8) [hex.len / 2]u8 {
+    var o: [hex.len / 2]u8 = undefined;
+    _ = std.fmt.hexToBytes(&o, hex) catch unreachable;
+    return o;
+}
+
+/// The kernel's `kernel/identity` {key}, landed as its first step states it.
+fn stateIdentity(k: *Kernel) !void {
+    var m = cbor.MapBuilder.init(k.a);
+    try m.put("event", cbor.string("kernel/identity"));
+    try m.put("key", .{ .bytes = try k.a.dupe(u8, &unhex(fee_instance)) });
+    _ = try k.state(m.value());
+}
+
+/// The locking script of a fee for the listing `o`.
+fn feeTo(a: Allocator, o: Out) ![]const u8 {
+    return a.dupe(u8, &try opns_market.feeScript(a, unhex(fee_instance), .{ .txid = o.txid, .vout = o.vout }));
+}
+
+/// `opns/market/fee/<at>` was stated once, exactly {satoshis, listing: "<listing>"}.
+fn expectFee(k: *Kernel, at: Out, sats: i64, listing: Out) !void {
+    const name = try std.fmt.allocPrint(k.a, "opns/market/fee/{s}.{d}", .{ &hexOf(at.txid), at.vout });
+    try testing.expectEqual(@as(usize, 1), k.versions(name));
+    const r = k.latest(name).?.record;
+    try testing.expectEqual(@as(usize, 2), r.map.len);
+    try testing.expectEqual(@as(?i128, sats), Value.intOf(r.get("satoshis")));
+    try testing.expectEqualStrings(try std.fmt.allocPrint(k.a, "{s}.{d}", .{ &hexOf(listing.txid), listing.vout }), Value.str(r.get("listing")).?);
+}
+
+/// The name at `from` listed by an OrdLock v2 output; the listing's outpoint.
+fn listAt(k: *Kernel, from: Out, salt: u32) !Out {
+    const raw = try mkv(k.a, &.{from}, &.{.{ .script = try hexFile(k.a, "src/fixtures/ordlock/v2_listing_vector.hex"), .sats = 1 }}, salt);
+    try testing.expectEqualSlices(u32, &.{0}, (try play(k, raw)).outputs);
+    return outAt(raw, 0);
+}
+
+test "market: the fee key: the vector the page and go-sdk check too; the owner's side derives the same key" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const listing: Out = .{ .txid = try hdr.fromHex("935e2a477bda8709874c548fda2d504d490891ccfa5f8443705a8b6a3f403fda"), .vout = 2 };
+    const key = try opns_market.feeKey(a, unhex(fee_instance), .{ .txid = listing.txid, .vout = listing.vout });
+    try testing.expectEqualSlices(u8, &unhex("023a812f2403a6d5a0b4be45ccb63282b081aae7d58b143434a7a86d6f1a63061d"), &key.toCompressedSec1());
+    try testing.expectEqualSlices(u8, &unhex("76a914d5173d367daa04390e51962e787df17e05ce7f6288ac"), try feeTo(a, listing));
+    const instance = ProtoWallet.init(try ec.PrivateKey.fromBytes(@splat(0x11)));
+    const own = try instance.getPublicKey(a, .{ .protocol = opns_market.protocol, .key_id = "935e2a477bda8709874c548fda2d504d490891ccfa5f8443705a8b6a3f403fda.2", .counterparty = .{ .type_ = .anyone }, .for_self = true });
+    try testing.expectEqualSlices(u8, &key.toCompressedSec1(), &own.toCompressedSec1());
+}
+
+test "market: a listing bought: its fee output stated once with the satoshis and the listing; without a fee, or with one paid to another listing's key: nothing; no identity stated: nothing" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try Fixtures.load(a);
+    // paid: 0 the listing's own key, 1 no fee, 2 another listing's key, 3 its own with no kernel/identity.
+    for (0..4) |paid| {
+        var k: Kernel = .{ .a = a };
+        if (paid != 3) try stateIdentity(&k);
+        try playAll(&k, try treeRaws(a, f));
+        const s = try listAt(&k, originOf(f, "935e2a47"), 201);
+        const j = try listAt(&k, originOf(f, "2b00ff12"), 202);
+        const front = try funding(a, &.{ 1000, 500 }, 203);
+        const fee: []const u8 = switch (paid) {
+            1 => "\x51",
+            2 => try feeTo(a, j),
+            else => try feeTo(a, s),
+        };
+        const bought = try mkv(a, &.{ outAt(front, 0), s, outAt(front, 1) }, &.{
+            .{ .script = "\x51", .sats = 0 }, .{ .script = "\x51", .sats = 1000 }, .{ .script = "\x53", .sats = 1 },
+            .{ .script = fee, .sats = 50 },   .{ .script = "\x51", .sats = 449 },
+        }, 204);
+        try testing.expectEqualSlices(u32, &.{2}, (try playWith(&k, bought, &.{front})).outputs);
+        try expectOne(try ask(&k, "name", "s"), outAt(bought, 2).txid, 2, null);
+        try testing.expectEqual(@as(usize, if (paid == 0) 1 else 0), k.under("opns/market/"));
+        if (paid == 0) try expectFee(&k, outAt(bought, 3), 50, s);
+    }
+}
+
+test "market: two names bought in one transaction with two fees: two facts, each naming its own listing" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try Fixtures.load(a);
+    var k: Kernel = .{ .a = a };
+    try stateIdentity(&k);
+    try playAll(&k, try treeRaws(a, f));
+    const s = try listAt(&k, originOf(f, "935e2a47"), 211);
+    const j = try listAt(&k, originOf(f, "2b00ff12"), 212);
+    const fund = try funding(a, &.{ 10000, 500 }, 213);
+    const batch = try mkv(a, &.{ outAt(fund, 0), s, j, outAt(fund, 1) }, &.{
+        .{ .script = "\x51", .sats = 7000 },        .{ .script = "\x51", .sats = 1000 }, .{ .script = "\x51", .sats = 2000 },
+        .{ .script = "\x51", .sats = 1 },           .{ .script = "\x51", .sats = 1 },    .{ .script = try feeTo(a, j), .sats = 100 },
+        .{ .script = try feeTo(a, s), .sats = 50 },
+    }, 214);
+    try testing.expectEqualSlices(u32, &.{ 3, 4 }, (try playWith(&k, batch, &.{fund})).outputs);
+    try testing.expectEqual(@as(usize, 2), k.under("opns/market/"));
+    try expectFee(&k, outAt(batch, 5), 100, j);
+    try expectFee(&k, outAt(batch, 6), 50, s);
+}
+
+test "market: a cancel states nothing; a purchase rolled back and restored states the same fee under the same name" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try Fixtures.load(a);
+    var k: Kernel = .{ .a = a };
+    try stateIdentity(&k);
+    try playAll(&k, try treeRaws(a, f));
+    const s = try listAt(&k, originOf(f, "935e2a47"), 221);
+    const j = try listAt(&k, originOf(f, "2b00ff12"), 222);
+    _ = try play(&k, try mkv(a, &.{s}, &.{.{ .script = "\x51", .sats = 1 }}, 223));
+    try testing.expectEqual(@as(usize, 0), k.under("opns/market/"));
+    const bought = try mkv(a, &.{j}, &.{ .{ .script = "\x53", .sats = 1 }, .{ .script = try feeTo(a, j), .sats = 50 } }, 224);
+    _ = try play(&k, bought);
+    try expectFee(&k, outAt(bought, 1), 50, j);
+    const name = try std.fmt.allocPrint(a, "opns/market/fee/{s}.1", .{&hexOf(outAt(bought, 1).txid)});
+    const before = k.latest(name).?;
+    try rollback(&k, bought);
+    try testing.expectEqual(@as(usize, 1), k.under("opns/market/"));
+    try restore(&k, bought);
+    try testing.expectEqual(@as(usize, 2), k.under("opns/market/"));
+    try testing.expectEqual(@as(usize, 2), k.versions(name));
+    try testing.expectEqualSlices(u8, before.id, k.latest(name).?.id);
+}
+
+/// An answer of the rate's two handlers: its status and body, application/json.
+fn expectAnswer(ans: Value, status: i128, body: ?[]const u8) !void {
+    try testing.expectEqual(@as(?i128, status), Value.intOf(ans.get("status")));
+    try testing.expectEqualStrings("application/json", Value.str(ans.get("type")).?);
+    if (body) |b| try testing.expectEqualStrings(b, Value.bytesOf(ans.get("body")).?);
+}
+
+test "market: the rate: never set reads 0; 500; 0 again; there is no upper bound; a body with no whole number, zero or above: 400, nothing stated" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var k: Kernel = .{ .a = arena.allocator() };
+    try expectAnswer(try opns_market.market(&k), 200, "{\"rate\":0}");
+    for ([_][2][]const u8{
+        .{ "{\"rate\":500}", "{\"rate\":500}" },
+        .{ "{\"rate\":0}", "{\"rate\":0}" },
+        .{ "{ \"rate\": 1000000 }", "{\"rate\":1000000}" },
+    }, 1..) |x, n| {
+        try expectAnswer(try opns_market.setRate(&k, x[0]), 200, x[1]);
+        try expectAnswer(try opns_market.market(&k), 200, x[1]);
+        try testing.expectEqual(n, k.versions("opns/market/rate"));
+        try testing.expectEqual(@as(usize, 1), k.latest("opns/market/rate").?.record.map.len);
+    }
+    for ([_][]const u8{ "", "x", "500", "null", "[500]", "{}", "{\"rate\":null}", "{\"rate\":\"500\"}", "{\"rate\":-1}", "{\"rate\":2.5}", "\xa0" }) |body| {
+        try expectAnswer(try opns_market.setRate(&k, body), 400, null);
+    }
+    try testing.expectEqual(@as(usize, 3), k.rows.items.len);
 }

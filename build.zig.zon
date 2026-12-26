@@ -1,6 +1,6 @@
 .{
     .name = .skein_opns,
-    .version = "0.6.1",
+    .version = "0.7.0",
     .minimum_zig_version = "0.16.0",
     .fingerprint = 0x2b9c31e7f7557395,
     .dependencies = .{

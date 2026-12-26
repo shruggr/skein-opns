@@ -129,6 +129,15 @@ The repositories take each other by local paths: skein's `next` at `../wt-skein-
    populated: the instance holds nothing until the genesis and the mints are submitted to
    `POST /overlay/submit` (header `x-topics: tm_opns`, body a BEEF).
    The whole history is given to it by `opns-fill` (`server/README.md`, "The history fill").
+
+   **The marketplace fee** is 0 until root sets it, in basis points of a listing's price (500 is 5%), with the
+   same wallet:
+   ```sh
+   1sat authfetch POST http://opns.localhost:8082/opns/market/rate --body '{"rate":500}'
+   curl -s http://127.0.0.1:8082/@opns/opns/market
+   ```
+   Both answer `{"rate":500}`. `{"rate":0}` ends the fee. The page asks each buyer to pay it to a key of the
+   instance's own (`README.md`, "The marketplace fee").
 9. The front is the operator's: TLS for the public host name to `127.0.0.1:8082`, the `Host` header kept.
     A host name whose first label is `opns` reaches the instance; another name needs
     `-host-name <name>=opns` on the run (so `-host-name D=opns` when `D` itself points here). A path `/@<handle>/…` names any instance whatever the host name.
